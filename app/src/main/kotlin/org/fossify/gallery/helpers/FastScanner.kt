@@ -276,10 +276,19 @@ object FastScanner {
      * Returns true when something changed.
      */
     fun quickRefresh(context: Context): Boolean {
-        val synced = syncWithMediaStore(context)
-        val quick = quickRefreshDirs(context)
-        return quick.isNotEmpty() || synced.isNotEmpty()
+        val synced = syncMediaStore(context)
+        val quick = quickRefreshFolders(context)
+        return quick || synced
     }
+
+    /** Stage one of [quickRefresh]: what MediaStore knows about new media, takes a few milliseconds. */
+    fun syncMediaStore(context: Context): Boolean {
+        ensureInit(context)
+        return syncWithMediaStore(context).isNotEmpty()
+    }
+
+    /** Stage two of [quickRefresh]: looks at the timestamps of the folders that matter most. */
+    fun quickRefreshFolders(context: Context): Boolean = quickRefreshDirs(context).isNotEmpty()
 
     /**
      * MediaStore hears about new and moved media at once, wherever it lands. The rows it names are put into the index

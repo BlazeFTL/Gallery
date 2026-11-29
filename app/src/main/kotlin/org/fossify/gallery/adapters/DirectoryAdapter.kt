@@ -845,6 +845,8 @@ class DirectoryAdapter(
         if (directories.hashCode() != currentDirectoriesHash) {
             currentDirectoriesHash = directories.hashCode()
             val old = dirs
+            // a list that is scrolled to its start stays at its start, so a folder that shows up first is seen
+            val wasAtStart = recyclerView.computeVerticalScrollOffset() == 0
             dirs = directories
             fillLockedFolders()
 
@@ -859,6 +861,9 @@ class DirectoryAdapter(
                     old[oldItemPosition] == directories[newItemPosition]
             }, false)
             diff.dispatchUpdatesTo(this)
+            if (wasAtStart) {
+                recyclerView.scrollToPosition(0)
+            }
             // a background refresh keeps the selection as long as every selected folder is still there
             val validKeys = directories.map { it.path.hashCode() }.toHashSet()
             if (selectedKeys.isEmpty() || !validKeys.containsAll(selectedKeys)) {
