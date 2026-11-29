@@ -21,6 +21,8 @@ internal val SETTINGS_ROW_SPECS = mapOf(
     R.id.settings_open_videos_on_separate_screen_holder to RowSpec(R.drawable.ic_set_open_videos_on_separate_screen, false),
     R.id.settings_allow_video_gestures_holder to RowSpec(R.drawable.ic_set_allow_video_gestures, false),
     R.id.settings_on_video_tap_holder to RowSpec(R.drawable.ic_set_on_video_tap, true),
+    R.id.settings_autoplay_motion_photos_holder to RowSpec(R.drawable.ic_set_autoplay_motion_photos, false),
+    R.id.settings_loop_motion_photos_holder to RowSpec(R.drawable.ic_set_loop_videos, false),
     R.id.settings_crop_thumbnails_holder to RowSpec(R.drawable.ic_set_crop_thumbnails, false),
     R.id.settings_animate_gifs_holder to RowSpec(R.drawable.ic_set_animate_gifs, false),
     R.id.settings_file_thumbnail_style_holder to RowSpec(R.drawable.ic_set_file_thumbnail_style, true),

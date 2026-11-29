@@ -208,7 +208,7 @@ object FastScanner {
             }
 
             synchronized(indexLock) {
-                index = ScanIndex(result.dirs)
+                index = ScanIndex(mergeWalkResult(old, index, result.dirs))
             }
             lastRoots = roots
             lastRefreshAt = System.currentTimeMillis()
@@ -220,6 +220,37 @@ object FastScanner {
         }
         scheduleSyncWatchers()
         return count
+    }
+
+    /**
+     * The walk can take a while. Whatever changed the index in the meantime (a download seen through MediaStore, a
+     * delete, a folder refresh) must not be overwritten by the older picture the walk has of those folders.
+     */
+    private fun mergeWalkResult(old: ScanIndex, current: ScanIndex, walked: Map<String, DirNode>): Map<String, DirNode> {
+        if (current === old) {
+            return walked
+        }
+
+        val merged = HashMap(walked)
+        val before = old.dirs
+        for ((path, node) in current.dirs) {
+            val previous = before[path]
+            if (previous === node) {
+                continue
+            }
+
+            val fromWalk = merged[path]
+            if (fromWalk == null || fromWalk === previous || node.scannedAt >= fromWalk.scannedAt) {
+                merged[path] = node
+            }
+        }
+
+        for ((path, previous) in before) {
+            if (!current.dirs.containsKey(path) && merged[path] === previous) {
+                merged.remove(path)
+            }
+        }
+        return merged
     }
 
     fun refreshIfStale(context: Context) {
@@ -245,15 +276,16 @@ object FastScanner {
      * Returns true when something changed.
      */
     fun quickRefresh(context: Context): Boolean {
-        val quick = quickRefreshDirs(context)
         val synced = syncWithMediaStore(context)
+        val quick = quickRefreshDirs(context)
         return quick.isNotEmpty() || synced.isNotEmpty()
     }
 
     /**
-     * MediaStore hears about new and moved media at once, wherever it lands. Every folder it names that the index
-     * does not know the file of is listed again, so a download into a folder buried deeper than the quick refresh
-     * looks is found within milliseconds too. Only what changed since the last check is asked for.
+     * MediaStore hears about new and moved media at once, wherever it lands. The rows it names are put into the index
+     * as they are, without waiting for a folder timestamp or a directory listing to show the same, because the file
+     * system view of another app's fresh file can lag behind. The folders are listed again a moment later, that drops
+     * anything which turned out not to be on the disk. Only what changed since the last check is asked for.
      */
     private fun syncWithMediaStore(context: Context): Set<String> {
         val dirs = index.dirs
@@ -264,7 +296,7 @@ object FastScanner {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(SCAN_PREFS, Context.MODE_PRIVATE)
         val nowSeconds = System.currentTimeMillis() / 1000L
-        val stale = HashSet<String>()
+        val rows = HashMap<String, ArrayList<FileEntry>>()
         var generation = -1L
         try {
             val mediaOnly = "${Files.FileColumns.MEDIA_TYPE} IN (${Files.FileColumns.MEDIA_TYPE_IMAGE}, ${Files.FileColumns.MEDIA_TYPE_VIDEO})"
@@ -287,12 +319,17 @@ object FastScanner {
                     return emptySet()
                 }
 
-                selection = "$mediaOnly AND ${Images.Media.DATE_ADDED} >= ?"
-                args = arrayOf((last - 5L).toString())
+                val since = (last - 5L).toString()
+                selection = "$mediaOnly AND (${Images.Media.DATE_ADDED} >= ? OR ${Images.Media.DATE_MODIFIED} >= ?)"
+                args = arrayOf(since, since)
             }
 
-            appContext.contentResolver.query(Files.getContentUri("external"), arrayOf(Images.Media.DATA), selection, args, null)?.use { cursor ->
+            val projection = arrayOf(Images.Media.DATA, Images.Media.SIZE, Images.Media.DATE_MODIFIED, Images.Media.DATE_TAKEN)
+            appContext.contentResolver.query(Files.getContentUri("external"), projection, selection, args, null)?.use { cursor ->
                 val dataIndex = cursor.getColumnIndexOrThrow(Images.Media.DATA)
+                val sizeIndex = cursor.getColumnIndexOrThrow(Images.Media.SIZE)
+                val modifiedIndex = cursor.getColumnIndexOrThrow(Images.Media.DATE_MODIFIED)
+                val takenIndex = cursor.getColumnIndexOrThrow(Images.Media.DATE_TAKEN)
                 while (cursor.moveToNext()) {
                     val path = cursor.getString(dataIndex) ?: continue
                     val slash = path.lastIndexOf('/')
@@ -300,38 +337,105 @@ object FastScanner {
                         continue
                     }
 
-                    val dir = path.substring(0, slash)
                     val name = path.substring(slash + 1)
-                    if (classifyMedia(name) == 0) {
+                    val kind = classifyMedia(name)
+                    // app private storage is never part of the index, see Walker
+                    if (kind == 0 || path.contains("/Android/data/") || path.contains("/Android/obb/")) {
                         continue
                     }
 
-                    val node = dirs[dir]
-                    if ((node == null || node.find(name) == null) && File(path).exists()) {
-                        stale.add(dir)
+                    // a zero size means the file is still being written, it shows up again when it is done
+                    val size = cursor.getLong(sizeIndex)
+                    if (size <= 0L) {
+                        continue
                     }
+
+                    val dir = path.substring(0, slash)
+                    val modified = cursor.getLong(modifiedIndex) * 1000L
+                    val known = dirs[dir]?.find(name)
+                    if (known != null && known.size == size && Math.abs(known.mtime - modified) < 2000L) {
+                        continue
+                    }
+
+                    val taken = cursor.getLong(takenIndex)
+                    rows.getOrPut(dir) { ArrayList() }.add(FileEntry(name, size, modified, if (taken > 0) taken else 0L, kind))
                 }
             }
-
-            // only remembered once the query worked, so a failed one is simply asked again next time
-            val editor = prefs.edit().putLong(KEY_MS_SECONDS, nowSeconds)
-            if (generation >= 0L) {
-                editor.putLong(KEY_MS_GENERATION, generation)
-            }
-            editor.apply()
         } catch (ignored: Exception) {
+            // nothing is remembered, the same rows are asked for next time
             return emptySet()
         }
 
-        if (stale.isEmpty()) {
-            return emptySet()
+        val changed = if (rows.isEmpty()) emptySet() else mergeMediaStoreRows(appContext, rows)
+
+        // remembered only after the rows are in the index
+        val editor = prefs.edit().putLong(KEY_MS_SECONDS, nowSeconds)
+        if (generation >= 0L) {
+            editor.putLong(KEY_MS_GENERATION, generation)
+        }
+        editor.apply()
+        return changed
+    }
+
+    private fun mergeMediaStoreRows(context: Context, rows: Map<String, List<FileEntry>>): Set<String> {
+        val now = System.currentTimeMillis()
+        val changed = HashSet<String>()
+        synchronized(indexLock) {
+            val copy = HashMap(index.dirs)
+            rows.forEach { (dir, entries) ->
+                val node = copy[dir]
+                val byName = HashMap<String, FileEntry>()
+                node?.files?.forEach { byName[it.name] = it }
+                var touched = false
+                entries.forEach { entry ->
+                    val previous = byName[entry.name]
+                    if (previous == null || previous.size != entry.size || Math.abs(previous.mtime - entry.mtime) >= 2000L) {
+                        byName[entry.name] = entry
+                        touched = true
+                    }
+                }
+
+                if (!touched) {
+                    return@forEach
+                }
+
+                val files = byName.values.sortedBy { it.name }.toTypedArray()
+                // a timestamp of -1 makes the next look at this folder list it for real
+                copy[dir] = if (node != null) {
+                    DirNode(-1L, now, node.hasNoMedia, node.burst, node.subdirs, files)
+                } else {
+                    DirNode(-1L, now, File(dir, NO_MEDIA_FILE).exists(), false, emptyArray(), files)
+                }
+                changed.add(dir)
+            }
+
+            if (changed.isNotEmpty()) {
+                index = ScanIndex(copy)
+            }
         }
 
-        val result = applyDirChanges(stale, false)
-        if (result.isNotEmpty()) {
-            scheduleSyncWatchers()
+        if (changed.isNotEmpty()) {
+            saveAsync()
+            scheduleVerify(context.applicationContext, changed)
         }
-        return result
+        return changed
+    }
+
+    /** Lists folders that got rows from MediaStore for real, twice, so a row without a file does not stay. */
+    private fun scheduleVerify(context: Context, dirs: Set<String>) {
+        val pending = HashSet(dirs)
+        for (delay in longArrayOf(1500L, 5000L)) {
+            worker.schedule({
+                try {
+                    val changed = applyDirChanges(pending, false)
+                    if (changed.isNotEmpty()) {
+                        scheduleSyncWatchers()
+                        mainHandler.post { listeners.values.forEach { it.onChanged(changed) } }
+                    }
+                } catch (ignored: Throwable) {
+                }
+            }, delay, TimeUnit.MILLISECONDS)
+        }
     }
 
     private fun quickRefreshDirs(context: Context): Set<String> {
@@ -1074,8 +1178,8 @@ object FastScanner {
         if (unknown) {
             mediaStoreDirty = false
             if (fast) {
-                changed.addAll(quickRefreshDirs(context))
                 changed.addAll(syncWithMediaStore(context))
+                changed.addAll(quickRefreshDirs(context))
             }
         }
 

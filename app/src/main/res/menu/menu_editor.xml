@@ -7,6 +7,11 @@
         android:title="@string/save_as"
         app:showAsAction="ifRoom" />
     <item
+        android:id="@+id/adjust"
+        android:icon="@drawable/ic_menu_adjust"
+        android:title="@string/adjust"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/overwrite_original"
         android:icon="@drawable/ic_menu_save"
         android:title="@string/overwrite_original"

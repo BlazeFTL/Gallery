@@ -38,6 +38,7 @@ import org.fossify.commons.extensions.isExternalStorageManager
 import org.fossify.commons.extensions.isImageFast
 import org.fossify.commons.extensions.isPathOnOTG
 import org.fossify.commons.extensions.isRestrictedWithSAFSdk30
+import org.fossify.commons.extensions.isVideoFast
 import org.fossify.commons.extensions.needsStupidWritePermissions
 import org.fossify.commons.extensions.recycleBinPath
 import org.fossify.commons.extensions.rescanPaths
@@ -57,6 +58,7 @@ import org.fossify.gallery.databinding.ThumbnailSectionBinding
 import org.fossify.gallery.databinding.VideoItemGridBinding
 import org.fossify.gallery.databinding.VideoItemListBinding
 import org.fossify.gallery.dialogs.DeleteWithRememberDialog
+import org.fossify.gallery.dialogs.VideoEditDialog
 import org.fossify.gallery.extensions.config
 import org.fossify.gallery.extensions.fixDateTaken
 import org.fossify.gallery.extensions.getShortcutImage
@@ -80,6 +82,7 @@ import org.fossify.gallery.extensions.tryCopyMoveFilesTo
 import org.fossify.gallery.extensions.updateDBMediaPath
 import org.fossify.gallery.extensions.updateFavorite
 import org.fossify.gallery.extensions.updateFavoritePaths
+import org.fossify.gallery.helpers.MotionPhotoHelper
 import org.fossify.gallery.helpers.PATH
 import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_BIG
@@ -335,7 +338,14 @@ class MediaAdapter(
 
     private fun editFile() {
         val path = getFirstSelectedItemPath() ?: return
-        activity.openEditor(path)
+        if (path.isVideoFast()) {
+            VideoEditDialog(activity, path) {
+                listener?.refreshItems()
+                finishActMode()
+            }
+        } else {
+            activity.openEditor(path)
+        }
     }
 
     private fun openPath() {
@@ -659,7 +669,10 @@ class MediaAdapter(
             currentMediaHash = thumbnailItems.hashCode()
             media = thumbnailItems
             notifyDataSetChanged()
-            finishActMode()
+            val validKeys = media.mapNotNull { (it as? Medium)?.path?.hashCode() }.toHashSet()
+            if (selectedKeys.isEmpty() || !validKeys.containsAll(selectedKeys)) {
+                finishActMode()
+            }
         }
     }
 
@@ -711,14 +724,22 @@ class MediaAdapter(
                 playPortraitOutline?.beVisibleIf(showFileTypes)
             }
 
-            if (showFileTypes && (medium.isGIF() || medium.isRaw() || medium.isSVG())) {
-                fileType?.setText(
-                    when (medium.type) {
-                        TYPE_GIFS -> R.string.gif
-                        TYPE_RAWS -> R.string.raw
-                        else -> R.string.svg
-                    }
-                )
+            val isMotionPhoto = medium.isImage() && MotionPhotoHelper.isMotionPhotoName(medium.name)
+            if (showFileTypes && (medium.isGIF() || medium.isRaw() || medium.isSVG() || isMotionPhoto)) {
+                if (isMotionPhoto) {
+                    // motion photos get their own icon instead of a text label
+                    fileType?.text = ""
+                    fileType?.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_motion_photo_vector, 0, 0, 0)
+                } else {
+                    fileType?.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0)
+                    fileType?.setText(
+                        when (medium.type) {
+                            TYPE_GIFS -> R.string.gif
+                            TYPE_RAWS -> R.string.raw
+                            else -> R.string.svg
+                        }
+                    )
+                }
                 fileType?.beVisible()
             } else {
                 fileType?.beGone()
@@ -772,9 +793,9 @@ class MediaAdapter(
             }
 
             val roundedCorners = when {
+                !config.fileRoundedCorners -> ROUNDED_CORNERS_NONE
                 isListViewType -> ROUNDED_CORNERS_SMALL
-                config.fileRoundedCorners -> ROUNDED_CORNERS_BIG
-                else -> ROUNDED_CORNERS_NONE
+                else -> ROUNDED_CORNERS_BIG
             }
 
             mediumThumbnail.setBackgroundResource(

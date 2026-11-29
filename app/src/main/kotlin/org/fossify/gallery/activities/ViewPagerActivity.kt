@@ -100,6 +100,7 @@ import org.fossify.gallery.databinding.ActivityMediumBinding
 import org.fossify.gallery.dialogs.DeleteWithRememberDialog
 import org.fossify.gallery.dialogs.SaveAsDialog
 import org.fossify.gallery.dialogs.SlideshowDialog
+import org.fossify.gallery.dialogs.VideoEditDialog
 import org.fossify.gallery.extensions.config
 import org.fossify.gallery.extensions.favoritesDB
 import org.fossify.gallery.extensions.fixDateTaken
@@ -152,6 +153,7 @@ import org.fossify.gallery.helpers.GO_TO_PREV_ITEM
 import org.fossify.gallery.helpers.HIDE_SYSTEM_UI_DELAY
 import org.fossify.gallery.helpers.IS_VIEW_INTENT
 import org.fossify.gallery.helpers.MAX_PRINT_SIDE_SIZE
+import org.fossify.gallery.helpers.MotionPhotoHelper
 import org.fossify.gallery.helpers.PATH
 import org.fossify.gallery.helpers.PORTRAIT_PATH
 import org.fossify.gallery.helpers.RECYCLE_BIN
@@ -189,6 +191,9 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     companion object {
         private const val REQUEST_VIEW_VIDEO = 1
         private const val SAVED_PATH = "current_path"
+
+        // lets the thumbnail grid scroll back to the item that was shown last
+        var lastViewedPath = ""
     }
 
     private var mPath = ""
@@ -212,6 +217,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     private var mFavoritePaths = ArrayList<String>()
     private var mIgnoredPaths = ArrayList<String>()
     private var mOriginalBrightness: Float? = null
+    private var mIsTogglingVisibility = false
 
     private val binding by viewBinding(ActivityMediumBinding::inflate)
 
@@ -262,6 +268,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     override fun onPause() {
         super.onPause()
         stopSlideshow()
+        lastViewedPath = getCurrentPath()
     }
 
     override fun onDestroy() {
@@ -300,9 +307,12 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
                 findItem(R.id.menu_set_as).isVisible = visibleBottomActions and BOTTOM_ACTION_SET_AS == 0
                 findItem(R.id.menu_copy_to_clipboard).isVisible = currentMedium.isImage()
                 findItem(R.id.menu_copy_to).isVisible = visibleBottomActions and BOTTOM_ACTION_COPY == 0
-                findItem(R.id.menu_move_to).isVisible = visibleBottomActions and BOTTOM_ACTION_MOVE == 0
+                findItem(R.id.menu_move_to).isVisible =
+                    visibleBottomActions and BOTTOM_ACTION_MOVE == 0 && !currentMedium.getIsInRecycleBin()
                 findItem(R.id.menu_save_as).isVisible = rotationDegrees != 0
                 findItem(R.id.menu_print).isVisible = currentMedium.isImage() || currentMedium.isRaw()
+                findItem(R.id.menu_export_motion_video).isVisible =
+                    currentMedium.isImage() && MotionPhotoHelper.isMotionPhotoName(currentMedium.name)
                 findItem(R.id.menu_resize).isVisible = visibleBottomActions and BOTTOM_ACTION_RESIZE == 0 && currentMedium.isImage()
                 findItem(R.id.menu_hide).isVisible =
                     (!isRPlus() || isExternalStorageManager()) && !currentMedium.isHidden() && visibleBottomActions and BOTTOM_ACTION_TOGGLE_VISIBILITY == 0 && !currentMedium.getIsInRecycleBin()
@@ -360,7 +370,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
                 R.id.menu_delete -> checkDeleteConfirmation()
                 R.id.menu_rename -> checkMediaManagementAndRename()
                 R.id.menu_print -> printFile()
-                R.id.menu_edit -> openEditor(getCurrentPath())
+                R.id.menu_edit -> editCurrentMedium()
                 R.id.menu_properties -> showProperties()
                 R.id.menu_show_on_map -> showFileOnMap(getCurrentPath())
                 R.id.menu_rotate_right -> rotateImage(90)
@@ -376,6 +386,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
                 R.id.menu_save_as -> saveImageAs()
                 R.id.menu_create_shortcut -> createShortcut()
                 R.id.menu_resize -> resizeImage()
+                R.id.menu_export_motion_video -> exportMotionVideo()
                 R.id.menu_settings -> launchSettings()
                 R.id.menu_copy_to_clipboard -> copyImageToClipboard()
                 else -> return@setOnMenuItemClickListener false
@@ -803,6 +814,11 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun toggleFileVisibility(hide: Boolean, callback: (() -> Unit)? = null) {
+        if (mIsTogglingVisibility) {
+            return
+        }
+        
+        mIsTogglingVisibility = true
         toggleFileVisibility(getCurrentPath(), hide) {
             val newFileName = it.getFilenameFromPath()
             binding.mediumViewerToolbar.title = newFileName
@@ -814,6 +830,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
             }
 
             refreshMenuItems()
+            mIsTogglingVisibility = false
             callback?.invoke()
         }
     }
@@ -956,7 +973,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         binding.bottomActions.bottomEdit.beVisibleIf(visibleBottomActions and BOTTOM_ACTION_EDIT != 0 && currentMedium?.isSVG() == false)
         binding.bottomActions.bottomEdit.setOnLongClickListener { toast(R.string.edit); true }
         binding.bottomActions.bottomEdit.setOnClickListener {
-            openEditor(getCurrentPath())
+            editCurrentMedium()
         }
 
         binding.bottomActions.bottomShare.beVisibleIf(visibleBottomActions and BOTTOM_ACTION_SHARE != 0)
@@ -1015,6 +1032,10 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         }
 
         binding.bottomActions.bottomToggleFileVisibility.setOnClickListener {
+            if (mIsTogglingVisibility) {
+                return@setOnClickListener
+            }
+            
             currentMedium?.apply {
                 toggleFileVisibility(!isHidden()) {
                     updateBottomActionIcons(currentMedium)
@@ -1040,7 +1061,9 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
             checkMediaManagementAndCopy(true)
         }
 
-        binding.bottomActions.bottomMove.beVisibleIf(visibleBottomActions and BOTTOM_ACTION_MOVE != 0)
+        binding.bottomActions.bottomMove.beVisibleIf(
+            visibleBottomActions and BOTTOM_ACTION_MOVE != 0 && currentMedium?.getIsInRecycleBin() == false
+        )
         binding.bottomActions.bottomMove.setOnLongClickListener { toast(org.fossify.commons.R.string.move); true }
         binding.bottomActions.bottomMove.setOnClickListener {
             moveFileTo()
@@ -1146,6 +1169,51 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     private fun restoreFile() {
         restoreRecycleBinPath(getCurrentPath()) {
             refreshViewPager()
+        }
+    }
+
+    private fun editCurrentMedium() {
+        val medium = getCurrentMedium() ?: return
+        if (medium.isVideo()) {
+            (getCurrentFragment() as? VideoFragment)?.pauseVideo()
+            VideoEditDialog(this, medium.path) {
+                refreshViewPager()
+            }
+        } else {
+            openEditor(medium.path)
+        }
+    }
+
+    private fun exportMotionVideo() {
+        val medium = getCurrentMedium() ?: return
+        ensureBackgroundThread {
+            val info = try {
+                MotionPhotoHelper.detectMotionPhoto(applicationContext, medium.path, medium.name)
+            } catch (ignored: Exception) {
+                null
+            }
+
+            if (info == null) {
+                toast(R.string.motion_video_not_found)
+                return@ensureBackgroundThread
+            }
+
+            val baseName = medium.name.substringBeforeLast('.').removeSuffix(".MP")
+            var destination = File(medium.parentPath, "$baseName.mp4")
+            var index = 1
+            while (destination.exists()) {
+                destination = File(medium.parentPath, "${baseName}_$index.mp4")
+                index++
+            }
+
+            if (MotionPhotoHelper.exportVideo(applicationContext, medium.path, info, destination)) {
+                rescanPaths(arrayListOf(destination.absolutePath)) {
+                    toast(org.fossify.commons.R.string.file_saved)
+                }
+            } else {
+                destination.delete()
+                toast(org.fossify.commons.R.string.unknown_error_occurred)
+            }
         }
     }
 
@@ -1328,8 +1396,9 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun gotMedia(thumbnailItems: ArrayList<ThumbnailItem>, ignorePlayingVideos: Boolean = false, refetchViewPagerPosition: Boolean = false) {
+        val favoritesOnly = MediaActivity.favoritesOnly && !isExternalIntent()
         val media = thumbnailItems.asSequence().filter {
-            it is Medium && !mIgnoredPaths.contains(it.path)
+            it is Medium && !mIgnoredPaths.contains(it.path) && (!favoritesOnly || it.isFavorite)
         }.map { it as Medium }.toMutableList() as ArrayList<Medium>
 
         if (isDirEmpty(media) || media.hashCode() == mPrevHashcode) {
@@ -1346,12 +1415,19 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
 
     private fun refreshUI(media: ArrayList<Medium>, refetchViewPagerPosition: Boolean) {
         mPrevHashcode = media.hashCode()
+        val shownPath = mMediaFiles.getOrNull(mPos)?.path
         mMediaFiles = media
 
         if (refetchViewPagerPosition || mPos == -1) {
             mPos = getPositionInList(media)
             if (mPos == -1) {
                 min(mPos, media.lastIndex)
+            }
+        } else if (shownPath != null) {
+            // the refreshed list can have items added or removed before the shown one, stay on the same file
+            val newPos = media.indexOfFirst { it.path == shownPath }
+            if (newPos != -1) {
+                mPos = newPos
             }
         }
 

@@ -84,6 +84,7 @@ import org.fossify.gallery.helpers.EXOPLAYER_MIN_BUFFER_MS
 import org.fossify.gallery.helpers.FAST_FORWARD_VIDEO_MS
 import org.fossify.gallery.helpers.MEDIUM
 import org.fossify.gallery.helpers.SHOULD_INIT_FRAGMENT
+import org.fossify.gallery.helpers.SdrToneMappingRenderersFactory
 import org.fossify.gallery.interfaces.PlaybackSpeedListener
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.views.MediaSideScroll
@@ -511,7 +512,7 @@ class VideoFragment : ViewPagerFragment(), TextureView.SurfaceTextureListener,
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        mExoPlayer = ExoPlayer.Builder(requireContext())
+        mExoPlayer = ExoPlayer.Builder(requireContext(), SdrToneMappingRenderersFactory(requireContext()))
             .setMediaSourceFactory(DefaultMediaSourceFactory(requireContext()))
             .setSeekParameters(SeekParameters.EXACT)
             .setLoadControl(loadControl)
@@ -837,7 +838,7 @@ class VideoFragment : ViewPagerFragment(), TextureView.SurfaceTextureListener,
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    private fun pauseVideo() {
+    fun pauseVideo() {
         if (mExoPlayer == null) {
             return
         }
@@ -914,6 +915,10 @@ class VideoFragment : ViewPagerFragment(), TextureView.SurfaceTextureListener,
         }
 
         mCurrTime = mExoPlayer!!.duration
+        // Video finished: clear the remembered position so the next open starts from the beginning (#969)
+        if (mConfig.rememberLastVideoPosition) {
+            mConfig.removeLastVideoPosition(mMedium.path)
+        }
         if (listener?.videoEnded() == false && mConfig.loopVideos) {
             playVideo()
         } else {

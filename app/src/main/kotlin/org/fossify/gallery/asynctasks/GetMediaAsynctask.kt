@@ -64,7 +64,10 @@ class GetMediaAsynctask(
 
     override fun onPostExecute(media: ArrayList<ThumbnailItem>) {
         super.onPostExecute(media)
-        callback(media)
+        // a stopped fetch holds a partial list, callers would delete everything missing from it
+        if (!mediaFetcher.shouldStop) {
+            callback(media)
+        }
     }
 
     fun stopFetching() {

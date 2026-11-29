@@ -174,6 +174,9 @@
     <string name="autoplay_videos">Play videos automatically</string>
     <string name="remember_last_video_position">Remember last video playback position</string>
     <string name="loop_videos">Loop videos</string>
+    <string name="motion_photos">Motion Photos</string>
+    <string name="autoplay_motion_photos">Play motion photos automatically</string>
+    <string name="loop_motion_photos">Loop motion photo videos</string>
     <string name="animate_gifs">Animate GIFs at thumbnails</string>
     <string name="max_brightness">Max brightness when viewing fullscreen media</string>
     <string name="render_ultra_hdr_photos">Show Ultra HDR photos in HDR</string>
@@ -325,4 +328,18 @@
     <string name="theme_violet" translatable="false">Violet</string>
     <string name="theme_rose" translatable="false">Rose</string>
     <string name="theme_mint" translatable="false">Mint</string>
+    <string name="motion_photo">Motion</string>
+    <string name="export_motion_video">Export motion video</string>
+    <string name="motion_video_not_found">No motion video found in this photo</string>
+    <string name="show_favorites_only">Show favorites only</string>
+    <string name="show_all_media">Show all media</string>
+    <string name="edit_video">Edit video</string>
+    <string name="video_start">Start</string>
+    <string name="video_end">End</string>
+    <string name="resulting_length">Resulting length</string>
+    <string name="remove_audio">Remove audio</string>
+    <string name="adjust">Adjust</string>
+    <string name="contrast">Contrast</string>
+    <string name="saturation">Saturation</string>
+    <string name="reset_adjustments">Reset</string>
 </resources>
