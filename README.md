@@ -13,7 +13,7 @@ No ads, no trackers, no network access.
 
 </div>
 
-Gallery is a fork of [Fossify Gallery](https://github.com/FossifyOrg/Gallery), which is itself based on [Simple Gallery](https://github.com/SimpleMobileTools/Simple-Gallery). The upstream project rarely receives updates, so this fork carries its own design, fixes and features.
+Gallery is a fork of [Fossify Gallery](https://github.com/FossifyOrg/Gallery), which is itself based on [Simple Gallery](https://github.com/SimpleMobileTools/Simple-Gallery). The upstream project rarely receives updates, so this fork carries its own design, fixes and features. Many of the fixes were taken from [Adman's Gallery](https://github.com/adman234/Gallery)
 
 ## Screenshots
 
@@ -40,6 +40,21 @@ Gallery is a fork of [Fossify Gallery](https://github.com/FossifyOrg/Gallery), w
 - Fixed a delete bug, deleting is instant and an interrupted delete is finished on the next start
 - Redesigned About page
 - Build workflow that outputs direct APKs, split by architecture
+
+## Ported from Adman's fork
+
+- The fullscreen view stays on the same file when its list refreshes.
+- A background refresh keeps your selection in the grid and the folder list.
+- Motion photos get a badge, a play button, autoplay and loop settings, and "Export motion video".
+- 360° and wide panoramas open in the sphere viewer.
+- The photo editor has Adjust for brightness, contrast and saturation.
+- HDR videos are tone-mapped to SDR.
+- The video editor does trim, speed (1/8x to 4x) and remove audio. It adds one new dependency, media3-transformer.
+- Going back from fullscreen scrolls the grid to the item you were viewing, and folders remember their scroll position.
+- "Show favorites only" is in every folder's menu. I kept it out of your media cache, so the normal view isn't overwritten.
+- Fixes #986, #1085, #1086, #1087 and #1154 are in.
+- #1095 was only a placeholder PR with stub files and no real code, so there was nothing to port.
+- The new settings toggles and menu items are wired into your Expressive styling with icons.
 
 ## Features
 
@@ -107,7 +122,7 @@ Signing uses `keystore.properties` (see `keystore.properties_sample`) or the `SI
 
 ## Credits
 
-Gallery builds on the work of the [Simple Gallery](https://github.com/SimpleMobileTools/Simple-Gallery) and [Fossify Gallery](https://github.com/FossifyOrg/Gallery) authors. The full list of libraries is in the app, under About, Open-source libraries.
+Gallery builds on the work of the [Simple Gallery](https://github.com/SimpleMobileTools/Simple-Gallery), Many of the fixes, features were taken from [Adman's Gallery](https://github.com/adman234/Gallery) and [Fossify Gallery](https://github.com/FossifyOrg/Gallery) authors. The full list of libraries is in the app, under About, Open-source libraries.
 
 ## License
 
