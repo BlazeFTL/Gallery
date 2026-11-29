@@ -27,6 +27,45 @@ class FileEntry(val name: String, val size: Long, val mtime: Long, @Volatile var
     fun takenOrModified() = if (taken > 0) taken else mtime
 }
 
+/**
+ * Media that MediaStore reported for a folder, kept for a while next to what the directory listing shows. Files that
+ * another app saves through MediaStore can take many seconds to show up in a listing of the file system (the view of
+ * a folder is cached), while they can already be opened by name. A listing that does not have them yet must not
+ * throw them out again, as long as the file can be looked up.
+ */
+internal object RecentMediaStoreAdds {
+    private const val KEEP_MS = 120_000L
+    private val byDir = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, Pair<FileEntry, Long>>>()
+
+    fun add(dir: String, entry: FileEntry) {
+        byDir.getOrPut(dir) { java.util.concurrent.ConcurrentHashMap() }[entry.name] = Pair(entry, System.currentTimeMillis())
+    }
+
+    fun get(dir: String): List<FileEntry> {
+        val names = byDir[dir] ?: return emptyList()
+        val limit = System.currentTimeMillis() - KEEP_MS
+        val result = ArrayList<FileEntry>(names.size)
+        val iterator = names.entries.iterator()
+        while (iterator.hasNext()) {
+            val (entry, addedAt) = iterator.next().value
+            if (addedAt < limit) {
+                iterator.remove()
+            } else {
+                result.add(entry)
+            }
+        }
+
+        if (names.isEmpty()) {
+            byDir.remove(dir)
+        }
+        return result
+    }
+
+    fun remove(dir: String, name: String) {
+        byDir[dir]?.remove(name)
+    }
+}
+
 /** One directory as last listed. Only media files are kept, plus the names of sub directories. */
 class DirNode(
     val mtime: Long,
@@ -202,6 +241,22 @@ internal fun listDirectory(path: String, old: DirNode?, forceFull: Boolean, now:
         val previous = old?.find(name)
         val taken = if (previous != null && previous.size == size && previous.mtime == modified) previous.taken else 0L
         files.add(FileEntry(name, size, modified, taken, kind))
+    }
+
+    val recent = RecentMediaStoreAdds.get(path)
+    if (recent.isNotEmpty()) {
+        val listed = files.mapTo(HashSet()) { it.name }
+        for (entry in recent) {
+            if (listed.contains(entry.name)) {
+                continue
+            }
+
+            if (File(path, entry.name).exists()) {
+                files.add(entry)
+            } else {
+                RecentMediaStoreAdds.remove(path, entry.name)
+            }
+        }
     }
 
     files.sortBy { it.name }

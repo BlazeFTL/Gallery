@@ -308,7 +308,8 @@ object FastScanner {
         val rows = HashMap<String, ArrayList<FileEntry>>()
         var generation = -1L
         try {
-            val mediaOnly = "${Files.FileColumns.MEDIA_TYPE} IN (${Files.FileColumns.MEDIA_TYPE_IMAGE}, ${Files.FileColumns.MEDIA_TYPE_VIDEO})"
+            // no media type in the query: a file another app just saved (a browser download for example) is often
+            // not typed as image or video yet, the extension decides what is media
             val selection: String
             val args: Array<String>
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -319,7 +320,7 @@ object FastScanner {
                     return emptySet()
                 }
 
-                selection = "$mediaOnly AND ${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?"
+                selection = "${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?"
                 args = arrayOf(last.toString())
             } else {
                 val last = prefs.getLong(KEY_MS_SECONDS, -1L)
@@ -329,7 +330,7 @@ object FastScanner {
                 }
 
                 val since = (last - 5L).toString()
-                selection = "$mediaOnly AND (${Images.Media.DATE_ADDED} >= ? OR ${Images.Media.DATE_MODIFIED} >= ?)"
+                selection = "${Images.Media.DATE_ADDED} >= ? OR ${Images.Media.DATE_MODIFIED} >= ?"
                 args = arrayOf(since, since)
             }
 
@@ -402,6 +403,9 @@ object FastScanner {
                         byName[entry.name] = entry
                         touched = true
                     }
+
+                    // a listing of the file system may not show the file yet, see RecentMediaStoreAdds
+                    RecentMediaStoreAdds.add(dir, byName[entry.name] ?: entry)
                 }
 
                 if (!touched) {
