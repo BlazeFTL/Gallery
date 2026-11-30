@@ -1789,7 +1789,8 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             // MediaStore reports new media at once, put it on screen before the folder timestamps are checked
             val stages = listOf<() -> Boolean>(
                 { FastScanner.syncMediaStore(this) },
-                { FastScanner.quickRefreshFolders(this) }
+                { FastScanner.quickRefreshFolders(this) },
+                { FastScanner.reconcileMediaStore(this) }
             )
             for (stage in stages) {
                 if (stage()) {
@@ -1829,17 +1830,18 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             }
         }
 
-        // 3. the rest of the storage: finds folders created deep inside other folders, repaints only on a change
-        if (fullWalk && warm && FastScanner.refresh(this, false) > 0) {
-            if (isDestroyed || isFinishing) {
-                return
-            }
-
-            newDirs.clear()
-            newDirs.addAll(buildNativeDirs(getImagesOnly, getVideosOnly))
-            if (generation == mDirsGeneration.get()) {
-                paintQuick()
-            }
+        // 3. the rest of the storage: finds folders created deep inside other folders. The walk can take half a
+        // minute, so it runs on its own thread and the list is reloaded when it found something
+        if (fullWalk && warm) {
+            val appContext = applicationContext
+            Thread {
+                try {
+                    if (FastScanner.refresh(appContext, false) > 0 && !isDestroyed && !isFinishing) {
+                        runOnUiThread { onStorageChanged() }
+                    }
+                } catch (ignored: Throwable) {
+                }
+            }.start()
         }
 
         // the walk above can take long: read the database again when it did, a delete may have finished meanwhile

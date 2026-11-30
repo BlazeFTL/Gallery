@@ -1,6 +1,7 @@
 package org.fossify.gallery.helpers
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.database.ContentObserver
 import android.media.MediaScannerConnection
 import android.os.Build
@@ -66,6 +67,8 @@ object FastScanner {
     private const val MAX_WATCHES = 2500
     private const val TOMBSTONE_TTL = 20_000L
     private const val DATE_TAKEN_SYNC_PERIOD = 6 * 60 * 60 * 1000L
+    private const val SYNC_OVERLAP = 10L
+    private const val FIRST_SYNC_WINDOW = 120L
     private const val SNAPSHOT_MAGIC = 0x47534958
     private const val SNAPSHOT_VERSION = 1
 
@@ -97,6 +100,26 @@ object FastScanner {
     private val worker = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "FastScanner").apply { isDaemon = true }
     }
+    // full walks of the storage can take half a minute, they must never delay the worker that handles changes
+    private val walkWorker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "FastScannerWalk").apply { isDaemon = true }
+    }
+    private val walkQueued = AtomicBoolean(false)
+    private val msSyncLock = Any()
+    private val reconcileLock = ReentrantLock()
+
+    @Volatile
+    private var lastMediaCount = -1
+
+    // MediaStore position of the last sync that is not on the disk yet, see rememberSyncPosition
+    @Volatile
+    private var pendingGeneration = -1L
+
+    @Volatile
+    private var pendingSeconds = -1L
+
+    @Volatile
+    private var syncPrefs: SharedPreferences? = null
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val listeners = ConcurrentHashMap<Any, ChangeListener>()
     private val dirtyDirs = ConcurrentHashMap.newKeySet<String>()
@@ -146,7 +169,7 @@ object FastScanner {
     /** Loads the saved index and walks the storage while the rest of the app is still starting up. */
     fun prewarm(context: Context) {
         val appContext = context.applicationContext
-        worker.execute {
+        walkWorker.execute {
             try {
                 resumePendingDeletes(appContext)
             } catch (ignored: Throwable) {
@@ -157,6 +180,25 @@ object FastScanner {
                     refresh(appContext, false)
                 }
             } catch (ignored: Throwable) {
+            }
+        }
+    }
+
+    /** One walk at a time, on its own thread. Listeners hear about it when the walk found something. */
+    private fun scheduleBackgroundWalk(context: Context) {
+        if (!walkQueued.compareAndSet(false, true)) {
+            return
+        }
+
+        val appContext = context.applicationContext
+        walkWorker.execute {
+            try {
+                if (isEnabled(appContext) && refresh(appContext, false) > 0) {
+                    mainHandler.post { listeners.values.forEach { it.onChanged(emptySet()) } }
+                }
+            } catch (ignored: Throwable) {
+            } finally {
+                walkQueued.set(false)
             }
         }
     }
@@ -262,11 +304,12 @@ object FastScanner {
     /** Cheap single folder refresh. New sub folders are walked as well. Returns true when the content changed. */
     fun refreshDir(context: Context, path: String, ignoreFreshness: Boolean = false): Boolean {
         ensureInit(context)
+        val synced = syncWithMediaStore(context).contains(path)
         val changed = applyDirChanges(listOf(path), true)
         if (changed.isNotEmpty()) {
             scheduleSyncWatchers()
         }
-        return changed.isNotEmpty()
+        return changed.isNotEmpty() || synced
     }
 
     /**
@@ -278,13 +321,23 @@ object FastScanner {
     fun quickRefresh(context: Context): Boolean {
         val synced = syncMediaStore(context)
         val quick = quickRefreshFolders(context)
-        return quick || synced
+        val reconciled = reconcileMediaStore(context)
+        return quick || synced || reconciled
     }
 
     /** Stage one of [quickRefresh]: what MediaStore knows about new media, takes a few milliseconds. */
     fun syncMediaStore(context: Context): Boolean {
         ensureInit(context)
         return syncWithMediaStore(context).isNotEmpty()
+    }
+
+    /**
+     * Stage three of [quickRefresh]: compares the whole MediaStore list with the index when its size changed.
+     * That catches what the delta missed and photos another app deleted.
+     */
+    fun reconcileMediaStore(context: Context): Boolean {
+        ensureInit(context)
+        return reconcileWithMediaStore(context).isNotEmpty()
     }
 
     /** Stage two of [quickRefresh]: looks at the timestamps of the folders that matter most. */
@@ -296,7 +349,11 @@ object FastScanner {
      * system view of another app's fresh file can lag behind. The folders are listed again a moment later, that drops
      * anything which turned out not to be on the disk. Only what changed since the last check is asked for.
      */
-    private fun syncWithMediaStore(context: Context): Set<String> {
+    private fun syncWithMediaStore(context: Context): Set<String> = synchronized(msSyncLock) {
+        syncWithMediaStoreLocked(context)
+    }
+
+    private fun syncWithMediaStoreLocked(context: Context): Set<String> {
         val dirs = index.dirs
         if (dirs.isEmpty()) {
             return emptySet()
@@ -304,38 +361,45 @@ object FastScanner {
 
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(SCAN_PREFS, Context.MODE_PRIVATE)
+        syncPrefs = prefs
         val nowSeconds = System.currentTimeMillis() / 1000L
         val rows = HashMap<String, ArrayList<FileEntry>>()
         var generation = -1L
         try {
+            // a position that is not on the disk yet is the newer one, the index in memory already holds its rows
+            val unsavedSeconds = pendingSeconds
+            val unsavedGeneration = pendingGeneration
+            val lastSeconds = if (unsavedSeconds >= 0L) unsavedSeconds else prefs.getLong(KEY_MS_SECONDS, -1L)
+            val sinceSeconds = if (lastSeconds < 0L) nowSeconds - FIRST_SYNC_WINDOW else lastSeconds - SYNC_OVERLAP
+            val since = sinceSeconds.coerceAtLeast(0L).toString()
+
             // no media type in the query: a file another app just saved (a browser download for example) is often
             // not typed as image or video yet, the extension decides what is media
-            val selection: String
-            val args: Array<String>
+            val clauses = ArrayList<String>()
+            val args = ArrayList<String>()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                generation = MediaStore.getGeneration(appContext, MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val last = prefs.getLong(KEY_MS_GENERATION, -1L)
-                if (last < 0L) {
-                    prefs.edit().putLong(KEY_MS_GENERATION, generation).putLong(KEY_MS_SECONDS, nowSeconds).apply()
-                    return emptySet()
+                try {
+                    generation = MediaStore.getGeneration(appContext, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    val lastGeneration = if (unsavedGeneration >= 0L) unsavedGeneration else prefs.getLong(KEY_MS_GENERATION, -1L)
+                    if (lastGeneration >= 0L) {
+                        // >= and not >: a row written in the same generation as the previous check must not be lost
+                        clauses.add("${MediaStore.MediaColumns.GENERATION_MODIFIED} >= ?")
+                        args.add(lastGeneration.toString())
+                    }
+                } catch (ignored: Exception) {
+                    generation = -1L
                 }
-
-                selection = "${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?"
-                args = arrayOf(last.toString())
-            } else {
-                val last = prefs.getLong(KEY_MS_SECONDS, -1L)
-                if (last < 0L) {
-                    prefs.edit().putLong(KEY_MS_SECONDS, nowSeconds).apply()
-                    return emptySet()
-                }
-
-                val since = (last - 5L).toString()
-                selection = "${Images.Media.DATE_ADDED} >= ? OR ${Images.Media.DATE_MODIFIED} >= ?"
-                args = arrayOf(since, since)
             }
 
+            // the generation alone is not trusted: whatever was added or changed in the last seconds is asked for too
+            clauses.add("${Images.Media.DATE_ADDED} >= ?")
+            args.add(since)
+            clauses.add("${Images.Media.DATE_MODIFIED} >= ?")
+            args.add(since)
+
             val projection = arrayOf(Images.Media.DATA, Images.Media.SIZE, Images.Media.DATE_MODIFIED, Images.Media.DATE_TAKEN)
-            appContext.contentResolver.query(Files.getContentUri("external"), projection, selection, args, null)?.use { cursor ->
+            val selection = clauses.joinToString(" OR ")
+            appContext.contentResolver.query(Files.getContentUri("external"), projection, selection, args.toTypedArray(), null)?.use { cursor ->
                 val dataIndex = cursor.getColumnIndexOrThrow(Images.Media.DATA)
                 val sizeIndex = cursor.getColumnIndexOrThrow(Images.Media.SIZE)
                 val modifiedIndex = cursor.getColumnIndexOrThrow(Images.Media.DATE_MODIFIED)
@@ -370,20 +434,177 @@ object FastScanner {
                     val taken = cursor.getLong(takenIndex)
                     rows.getOrPut(dir) { ArrayList() }.add(FileEntry(name, size, modified, if (taken > 0) taken else 0L, kind))
                 }
-            }
+            } ?: return emptySet()
         } catch (ignored: Exception) {
             // nothing is remembered, the same rows are asked for next time
             return emptySet()
         }
 
         val changed = if (rows.isEmpty()) emptySet() else mergeMediaStoreRows(appContext, rows)
+        rememberSyncPosition(prefs, generation, nowSeconds, changed.isNotEmpty())
+        return changed
+    }
 
-        // remembered only after the rows are in the index
-        val editor = prefs.edit().putLong(KEY_MS_SECONDS, nowSeconds)
+    /**
+     * The position of a sync is written down only together with the index that holds its rows. Otherwise an app that
+     * is killed before the index is saved would start again with the old index and skip the rows it already got.
+     */
+    private fun rememberSyncPosition(prefs: SharedPreferences, generation: Long, seconds: Long, indexChanged: Boolean) {
+        if (!indexChanged && pendingSeconds < 0L) {
+            val editor = prefs.edit().putLong(KEY_MS_SECONDS, seconds)
+            if (generation >= 0L) {
+                editor.putLong(KEY_MS_GENERATION, generation)
+            }
+            editor.apply()
+            return
+        }
+
+        pendingSeconds = seconds
+        if (generation >= 0L) {
+            pendingGeneration = generation
+        }
+        saveAsync()
+    }
+
+    private fun commitSyncPosition(seconds: Long, generation: Long) {
+        if (seconds < 0L) {
+            return
+        }
+
+        val prefs = syncPrefs ?: return
+        val editor = prefs.edit().putLong(KEY_MS_SECONDS, seconds)
         if (generation >= 0L) {
             editor.putLong(KEY_MS_GENERATION, generation)
         }
         editor.apply()
+        if (pendingSeconds == seconds) {
+            pendingSeconds = -1L
+            pendingGeneration = -1L
+        }
+    }
+
+    private fun queryMediaCount(context: Context): Int {
+        return try {
+            val selection = "${Files.FileColumns.MEDIA_TYPE} IN (${Files.FileColumns.MEDIA_TYPE_IMAGE}, ${Files.FileColumns.MEDIA_TYPE_VIDEO})"
+            context.contentResolver.query(Files.getContentUri("external"), arrayOf(MediaStore.MediaColumns._ID), selection, null, null)?.use { it.count } ?: -1
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
+    /**
+     * Safety net for the delta above. When the number of image and video rows of MediaStore differs from the last
+     * look, the whole list is compared with the index: rows the index misses are added, entries which MediaStore
+     * dropped and which are gone from the disk are removed. That is how photos deleted by another app disappear at once.
+     */
+    private fun reconcileWithMediaStore(context: Context): Set<String> {
+        if (index.dirs.isEmpty() || !reconcileLock.tryLock()) {
+            return emptySet()
+        }
+
+        try {
+            return reconcileLocked(context.applicationContext)
+        } catch (ignored: Throwable) {
+            return emptySet()
+        } finally {
+            reconcileLock.unlock()
+        }
+    }
+
+    private fun reconcileLocked(context: Context): Set<String> {
+        val count = queryMediaCount(context)
+        if (count < 0 || count == lastMediaCount) {
+            return emptySet()
+        }
+
+        val dirs = index.dirs
+        val seen = HashMap<String, HashSet<String>>()
+        val missing = HashMap<String, ArrayList<FileEntry>>()
+        val dying = getTombstones()
+        val projection = arrayOf(Images.Media.DATA, Images.Media.SIZE, Images.Media.DATE_MODIFIED, Images.Media.DATE_TAKEN)
+        val selection = "${Files.FileColumns.MEDIA_TYPE} IN (${Files.FileColumns.MEDIA_TYPE_IMAGE}, ${Files.FileColumns.MEDIA_TYPE_VIDEO})"
+        val cursor = context.contentResolver.query(Files.getContentUri("external"), projection, selection, null, null)
+            ?: return emptySet()
+        cursor.use {
+            val dataIndex = it.getColumnIndexOrThrow(Images.Media.DATA)
+            val sizeIndex = it.getColumnIndexOrThrow(Images.Media.SIZE)
+            val modifiedIndex = it.getColumnIndexOrThrow(Images.Media.DATE_MODIFIED)
+            val takenIndex = it.getColumnIndexOrThrow(Images.Media.DATE_TAKEN)
+            while (it.moveToNext()) {
+                val path = it.getString(dataIndex) ?: continue
+                val slash = path.lastIndexOf('/')
+                if (slash <= 0) {
+                    continue
+                }
+
+                val name = path.substring(slash + 1)
+                val kind = classifyMedia(name)
+                if (kind == 0 || path.contains("/Android/data/") || path.contains("/Android/obb/")) {
+                    continue
+                }
+
+                val dir = path.substring(0, slash)
+                seen.getOrPut(dir) { HashSet() }.add(name)
+                val size = it.getLong(sizeIndex)
+                if (size <= 0L || dirs[dir]?.find(name) != null || dying[dir]?.contains(name) == true) {
+                    continue
+                }
+
+                val taken = it.getLong(takenIndex)
+                missing.getOrPut(dir) { ArrayList() }.add(
+                    FileEntry(name, size, it.getLong(modifiedIndex) * 1000L, if (taken > 0) taken else 0L, kind)
+                )
+            }
+        }
+
+        // entries MediaStore does not list: files in hidden folders never are, so only the disk can tell
+        val removedByDir = HashMap<String, HashSet<String>>()
+        for ((dir, node) in dirs) {
+            if (node.files.isEmpty()) {
+                continue
+            }
+
+            val listed = seen[dir]
+            var budget = if (listed == null) 3 else Int.MAX_VALUE
+            for (file in node.files) {
+                if (listed != null && listed.contains(file.name)) {
+                    continue
+                }
+
+                if (budget <= 0) {
+                    break
+                }
+
+                budget--
+                if (!File(dir, file.name).exists()) {
+                    removedByDir.getOrPut(dir) { HashSet() }.add(file.name)
+                    // a folder MediaStore knows nothing about lost a file: look at all of them
+                    budget = Int.MAX_VALUE
+                }
+            }
+        }
+
+        val changed = HashSet<String>()
+        if (removedByDir.isNotEmpty()) {
+            synchronized(indexLock) {
+                val copy = HashMap(index.dirs)
+                removedByDir.forEach { (dir, names) ->
+                    val node = copy[dir] ?: return@forEach
+                    val kept = node.files.filter { !names.contains(it.name) }.toTypedArray()
+                    // a timestamp of -1 makes the next look at this folder list it for real
+                    copy[dir] = DirNode(-1L, node.scannedAt, node.hasNoMedia, node.burst, node.subdirs, kept)
+                    changed.add(dir)
+                }
+                index = ScanIndex(copy)
+            }
+            saveAsync()
+        }
+
+        if (missing.isNotEmpty()) {
+            changed.addAll(mergeMediaStoreRows(context, missing))
+        }
+
+        lastMediaCount = count
         return changed
     }
 
@@ -1207,6 +1428,7 @@ object FastScanner {
             if (fast) {
                 changed.addAll(syncWithMediaStore(context))
                 changed.addAll(quickRefreshDirs(context))
+                changed.addAll(reconcileWithMediaStore(context))
             }
         }
 
@@ -1217,9 +1439,7 @@ object FastScanner {
 
         // something changed that no watcher reported: look at the rest of the storage once in a while
         if (unknown && fast && System.currentTimeMillis() - lastRefreshAt > MEDIASTORE_REFRESH_GAP) {
-            if (refresh(context, false) > 0) {
-                mainHandler.post { listeners.values.forEach { it.onChanged(emptySet()) } }
-            }
+            scheduleBackgroundWalk(context)
         }
     }
 
@@ -1349,14 +1569,19 @@ object FastScanner {
             worker.schedule({
                 savePending.set(false)
                 try {
-                    saveSnapshot(file, index)
+                    // read before the index: the position can only be older than the index that is saved
+                    val seconds = pendingSeconds
+                    val generation = pendingGeneration
+                    if (saveSnapshot(file, index)) {
+                        commitSyncPosition(seconds, generation)
+                    }
                 } catch (ignored: Throwable) {
                 }
             }, SNAPSHOT_SAVE_DELAY, TimeUnit.MILLISECONDS)
         }
     }
 
-    private fun saveSnapshot(file: File, snapshot: ScanIndex) {
+    private fun saveSnapshot(file: File, snapshot: ScanIndex): Boolean {
         val temp = File(file.path + ".tmp")
         DataOutputStream(BufferedOutputStream(FileOutputStream(temp), 1 shl 16)).use { out ->
             out.writeInt(SNAPSHOT_MAGIC)
@@ -1383,7 +1608,9 @@ object FastScanner {
 
         if (!temp.renameTo(file)) {
             temp.delete()
+            return false
         }
+        return true
     }
 
     private fun loadSnapshot(file: File): ScanIndex? {
