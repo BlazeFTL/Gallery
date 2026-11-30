@@ -1276,6 +1276,10 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
             FastScanner.removeFromMediaStore(appContext, doneItems)
             FastScanner.journalDone(journal)
+            if (toRecycleBin && doneItems.isNotEmpty()) {
+                // the folder list is behind this screen: the Recycle bin entry there has to pick up the new rows
+                FastScanner.notifyChanged(this@MediaActivity)
+            }
 
             if (folderEmptied) {
                 if (failedCount == 0) {

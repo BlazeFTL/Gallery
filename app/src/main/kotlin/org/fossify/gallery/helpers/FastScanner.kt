@@ -1073,6 +1073,20 @@ object FastScanner {
     }
 
     /**
+     * For changes the file system watchers can not see, like the Recycle bin rows that are written after a delete
+     * finished. [except] is the screen that caused the change and refreshes itself.
+     */
+    fun notifyChanged(except: Any? = null) {
+        mainHandler.post {
+            listeners.entries.toList().forEach { (owner, listener) ->
+                if (owner !== except) {
+                    listener.onChanged(emptySet())
+                }
+            }
+        }
+    }
+
+    /**
      * Call from onResume of screens showing folders or media. Watching goes on for a while after the last screen
      * left, so changes made in the meantime are in the index when the app comes back.
      */
