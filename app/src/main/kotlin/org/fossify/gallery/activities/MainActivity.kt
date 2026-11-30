@@ -1636,6 +1636,82 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         mDirs = dirs.clone() as ArrayList<Directory>
     }
 
+    // Favorites and Recycle bin entries come from the database, not from the file system.
+    // Fresh objects every time, null when the database could not be read.
+    private fun buildSpecialDirs(
+        fetcher: MediaFetcher,
+        imagesOnly: Boolean,
+        videosOnly: Boolean,
+        getProperFileSize: Boolean
+    ): ArrayList<Directory>? {
+        return try {
+            val favoritePaths = getFavoritePaths()
+            val includedFolders = config.includedFolders
+            val albumCovers = config.parseAlbumCovers()
+            val hiddenString = getString(R.string.hidden)
+            val result = ArrayList<Directory>()
+            val specialPaths = arrayListOf(FAVORITES)
+            if (config.showRecycleBinAtFolders) {
+                specialPaths.add(RECYCLE_BIN)
+            }
+
+            for (special in specialPaths) {
+                if (special == FAVORITES && favoritePaths.isEmpty()) {
+                    continue
+                }
+
+                // only Favorites needs the date taken table, the Recycle bin rows carry their own values
+                val dateTakens = if (special == FAVORITES) fetcher.getDateTakens() else HashMap()
+                val specialMedia = fetcher.getFilesFrom(
+                    curPath = special,
+                    isPickImage = imagesOnly,
+                    isPickVideo = videosOnly,
+                    getProperDateTaken = true,
+                    getProperLastModified = true,
+                    getProperFileSize = getProperFileSize,
+                    favoritePaths = favoritePaths,
+                    getVideoDurations = false,
+                    lastModifieds = HashMap(),
+                    dateTakens = dateTakens,
+                    android11Files = null
+                )
+
+                if (specialMedia.isEmpty()) {
+                    continue
+                }
+
+                val specialDir = createDirectoryFromMedia(
+                    path = special,
+                    curMedia = specialMedia,
+                    albumCovers = albumCovers,
+                    hiddenString = hiddenString,
+                    includedFolders = includedFolders,
+                    getProperFileSize = getProperFileSize,
+                    noMediaFolders = ArrayList()
+                )
+
+                if (!isFavoritesHidden(specialDir)) {
+                    result.add(specialDir)
+                }
+            }
+            result
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun isFavoritesHidden(dir: Directory) = dir.areFavorites()
+            && !config.shouldShowHidden
+            && dir.tmb.getFilenameFromPath().startsWith('.')
+
+    // Only used when the database could not be read. Copies, so nothing painted earlier is changed in place.
+    private fun cachedSpecialDirs(cachedDirs: List<Directory>): List<Directory> {
+        return cachedDirs
+            .filter { (it.areFavorites() || (it.isRecycleBin() && config.showRecycleBinAtFolders)) && it.mediaCnt > 0 }
+            .filter { !isFavoritesHidden(it) }
+            .map { it.copy() }
+    }
+
     // Folder list straight from the in-memory index. Files that are being deleted are already hidden in it.
     private fun buildNativeDirs(
         imagesOnly: Boolean,
@@ -1668,25 +1744,22 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         val getVideosOnly = getVideos && !getImages
         val getProperFileSize = config.directorySorting and SORT_BY_SIZE != 0
         val tempFolderPath = config.tempFolderPath
-        val albumCovers = config.parseAlbumCovers()
-        val hiddenString = getString(R.string.hidden)
+        val startedAt = System.currentTimeMillis()
 
         val warm = FastScanner.isWarm(this)
         val snapshotSignature = directorySnapshotSignature(getImagesOnly, getVideosOnly)
         val newDirs = ArrayList<Directory>()
 
-        // show the scanned folders at once with the Favorites and Recycle bin entries of the last run,
-        // the slower lookups of those two follow below and refresh the list only if something changed
+        // Favorites and the Recycle bin live in the database. They are cheap to read, so they are built before any
+        // scan and are right from the first paint, however long the storage walk below takes
+        val fetcher = MediaFetcher(applicationContext)
+        mLastMediaFetcher = fetcher
+        var specialDirs = buildSpecialDirs(fetcher, getImagesOnly, getVideosOnly, getProperFileSize)
+
+        // show the scanned folders at once together with Favorites and the Recycle bin
         fun paintQuick() {
             val quickDirs = ArrayList<Directory>(newDirs)
-            cachedDirs.filter { it.areFavorites() || (it.isRecycleBin() && config.showRecycleBinAtFolders) }.forEach { special ->
-                val hideFavorites = special.areFavorites()
-                        && !config.shouldShowHidden
-                        && special.tmb.getFilenameFromPath().startsWith('.')
-                if (!hideFavorites) {
-                    quickDirs.add(special)
-                }
-            }
+            quickDirs.addAll(specialDirs ?: cachedSpecialDirs(cachedDirs))
 
             if (tempFolderPath.isNotEmpty() && quickDirs.none { it.path == tempFolderPath }) {
                 cachedDirs.firstOrNull { it.path == tempFolderPath }?.let { quickDirs.add(it) }
@@ -1769,58 +1842,11 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             }
         }
 
-        // Favorites and the Recycle bin live in the database, use the regular loader for them
-        val fetcher = MediaFetcher(applicationContext)
-        mLastMediaFetcher = fetcher
-        val favoritePaths = getFavoritePaths()
-        val includedFolders = config.includedFolders
-        val noMediaFolders by lazy { getNoMediaFoldersSync() }
-        val dateTakens by lazy { fetcher.getDateTakens() }
-        val specialPaths = arrayListOf(FAVORITES)
-        if (config.showRecycleBinAtFolders) {
-            specialPaths.add(RECYCLE_BIN)
+        // the walk above can take long: read the database again when it did, a delete may have finished meanwhile
+        if (System.currentTimeMillis() - startedAt > 1500L) {
+            specialDirs = buildSpecialDirs(fetcher, getImagesOnly, getVideosOnly, getProperFileSize) ?: specialDirs
         }
-
-        for (special in specialPaths) {
-            if (special == FAVORITES && favoritePaths.isEmpty()) {
-                continue
-            }
-
-            val specialMedia = fetcher.getFilesFrom(
-                curPath = special,
-                isPickImage = getImagesOnly,
-                isPickVideo = getVideosOnly,
-                getProperDateTaken = true,
-                getProperLastModified = true,
-                getProperFileSize = getProperFileSize,
-                favoritePaths = favoritePaths,
-                getVideoDurations = false,
-                lastModifieds = HashMap(),
-                dateTakens = dateTakens,
-                android11Files = null
-            )
-
-            if (specialMedia.isEmpty()) {
-                continue
-            }
-
-            val specialDir = createDirectoryFromMedia(
-                path = special,
-                curMedia = specialMedia,
-                albumCovers = albumCovers,
-                hiddenString = hiddenString,
-                includedFolders = includedFolders,
-                getProperFileSize = getProperFileSize,
-                noMediaFolders = noMediaFolders
-            )
-
-            val hideFavorites = special == FAVORITES
-                    && !config.shouldShowHidden
-                    && specialDir.tmb.getFilenameFromPath().startsWith('.')
-            if (!hideFavorites) {
-                newDirs.add(specialDir)
-            }
-        }
+        newDirs.addAll(specialDirs ?: cachedSpecialDirs(cachedDirs))
 
         if (tempFolderPath.isNotEmpty() && newDirs.none { it.path == tempFolderPath }) {
             cachedDirs.firstOrNull { it.path == tempFolderPath }?.let { newDirs.add(it) }
