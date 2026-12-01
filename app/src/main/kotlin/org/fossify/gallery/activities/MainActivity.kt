@@ -1790,7 +1790,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             val stages = listOf<() -> Boolean>(
                 { FastScanner.syncMediaStore(this) },
                 { FastScanner.quickRefreshFolders(this) },
-                { FastScanner.reconcileMediaStore(this) }
+                { FastScanner.reconcileMediaStore(this, true) }
             )
             for (stage in stages) {
                 if (stage()) {

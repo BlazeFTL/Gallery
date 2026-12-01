@@ -69,6 +69,7 @@ object FastScanner {
     private const val DATE_TAKEN_SYNC_PERIOD = 6 * 60 * 60 * 1000L
     private const val SYNC_OVERLAP = 10L
     private const val FIRST_SYNC_WINDOW = 120L
+    private const val RECONCILE_MIN_GAP = 2000L
     private const val SNAPSHOT_MAGIC = 0x47534958
     private const val SNAPSHOT_VERSION = 1
 
@@ -110,6 +111,9 @@ object FastScanner {
 
     @Volatile
     private var lastMediaCount = -1
+
+    @Volatile
+    private var nextReconcileAt = 0L
 
     // MediaStore position of the last sync that is not on the disk yet, see rememberSyncPosition
     @Volatile
@@ -321,7 +325,7 @@ object FastScanner {
     fun quickRefresh(context: Context): Boolean {
         val synced = syncMediaStore(context)
         val quick = quickRefreshFolders(context)
-        val reconciled = reconcileMediaStore(context)
+        val reconciled = reconcileMediaStore(context, true)
         return quick || synced || reconciled
     }
 
@@ -335,9 +339,9 @@ object FastScanner {
      * Stage three of [quickRefresh]: compares the whole MediaStore list with the index when its size changed.
      * That catches what the delta missed and photos another app deleted.
      */
-    fun reconcileMediaStore(context: Context): Boolean {
+    fun reconcileMediaStore(context: Context, force: Boolean = false): Boolean {
         ensureInit(context)
-        return reconcileWithMediaStore(context).isNotEmpty()
+        return reconcileWithMediaStore(context, force).isNotEmpty()
     }
 
     /** Stage two of [quickRefresh]: looks at the timestamps of the folders that matter most. */
@@ -497,13 +501,13 @@ object FastScanner {
      * look, the whole list is compared with the index: rows the index misses are added, entries which MediaStore
      * dropped and which are gone from the disk are removed. That is how photos deleted by another app disappear at once.
      */
-    private fun reconcileWithMediaStore(context: Context): Set<String> {
+    private fun reconcileWithMediaStore(context: Context, force: Boolean): Set<String> {
         if (index.dirs.isEmpty() || !reconcileLock.tryLock()) {
             return emptySet()
         }
 
         try {
-            return reconcileLocked(context.applicationContext)
+            return reconcileLocked(context.applicationContext, force)
         } catch (ignored: Throwable) {
             return emptySet()
         } finally {
@@ -511,9 +515,16 @@ object FastScanner {
         }
     }
 
-    private fun reconcileLocked(context: Context): Set<String> {
+    private fun reconcileLocked(context: Context, force: Boolean): Set<String> {
         val count = queryMediaCount(context)
-        if (count < 0 || count == lastMediaCount) {
+        if (count < 0) {
+            return emptySet()
+        }
+
+        // the size can stay the same when folders are moved: the rows keep their ids and only get a new path. So a
+        // screen that loads asks for a real comparison, spaced out by how long the last one took
+        val startedAt = System.currentTimeMillis()
+        if (count == lastMediaCount && (!force || startedAt < nextReconcileAt)) {
             return emptySet()
         }
 
@@ -605,6 +616,8 @@ object FastScanner {
         }
 
         lastMediaCount = count
+        val took = System.currentTimeMillis() - startedAt
+        nextReconcileAt = System.currentTimeMillis() + maxOf(RECONCILE_MIN_GAP, took * 4)
         return changed
     }
 
@@ -1416,7 +1429,9 @@ object FastScanner {
         val changed = HashSet<String>()
         val fast = isEnabled(context)
         if (fast && dirs.isNotEmpty()) {
-            changed.addAll(applyDirChanges(dirs, true))
+            // an event says the folder changed. Its timestamp is not asked first: the file system can keep serving the
+            // old one for many seconds after a move or a delete done by another app
+            changed.addAll(applyDirChanges(dirs, false))
             if (changed.isNotEmpty()) {
                 scheduleSyncWatchers()
             }
@@ -1428,7 +1443,7 @@ object FastScanner {
             if (fast) {
                 changed.addAll(syncWithMediaStore(context))
                 changed.addAll(quickRefreshDirs(context))
-                changed.addAll(reconcileWithMediaStore(context))
+                changed.addAll(reconcileWithMediaStore(context, true))
             }
         }
 
