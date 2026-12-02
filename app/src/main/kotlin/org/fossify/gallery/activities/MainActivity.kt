@@ -11,6 +11,7 @@ import android.provider.MediaStore.Video
 import android.view.ViewGroup
 import android.widget.RelativeLayout
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.RecyclerView
 import org.fossify.commons.dialogs.CreateNewFolderDialog
 import org.fossify.commons.dialogs.FilePickerDialog
@@ -132,6 +133,7 @@ import org.fossify.gallery.helpers.LOCATION_INTERNAL
 import org.fossify.gallery.helpers.MAX_COLUMN_COUNT
 import org.fossify.gallery.helpers.MONTH_MILLISECONDS
 import org.fossify.gallery.helpers.MediaFetcher
+import org.fossify.gallery.helpers.MediaStoreDelta
 import org.fossify.gallery.helpers.FastScanner
 import org.fossify.gallery.helpers.PendingRemovals
 import org.fossify.gallery.helpers.PICKED_PATHS
@@ -157,6 +159,7 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicInteger
 import org.fossify.gallery.extensions.applyExpressivePopup
 
 class MainActivity : SimpleActivity(), DirectoryOperationsListener {
@@ -176,6 +179,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     private var mAllowPickingMultiple = false
     private var mIsThirdPartyIntent = false
     private var mIsGettingDirs = false
+    private val mScanId = AtomicInteger()
     private var mLoadedInitialPhotos = false
     private var mPaintedSnapshot = false
     private var mShouldStopFetching = false
@@ -349,6 +353,10 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
 
         refreshMenuItems()
 
+        if (hasAllPermissions(getPermissionsToRequest())) {
+            checkNewMedia()
+        }
+
         if (mStoredAnimateGifs != config.animateGifs) {
             getRecyclerAdapter()?.updateAnimateGifs(config.animateGifs)
         }
@@ -413,7 +421,6 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         super.onPause()
         FastScanner.removeChangeListener(this)
         FastScanner.onBackground()
-        Thread { ScanLog.dump() }.start()
         binding.directoriesRefreshLayout.isRefreshing = false
         mIsGettingDirs = false
         storeStateVariables()
@@ -730,9 +737,26 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             return
         }
 
-        getCachedDirectories(getVideos && !getImages, getImages && !getVideos) {
-            gotDirectories(addTempFolderIfNeeded(it))
+        ensureBackgroundThread {
+            // cache whatever was added since the last check first, so new media shows up together with the cached folders
+            MediaStoreDelta.apply(applicationContext)
+            getCachedDirectories(getVideos && !getImages, getImages && !getVideos) {
+                gotDirectories(addTempFolderIfNeeded(it))
+            }
         }
+    }
+
+    override fun onNewMediaCached(changedFolders: Set<String>) {
+        // while paused the cache is already up to date, onResume shows it
+        val isResumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        if (!isResumed || config.showAll || binding.mainMenu.isSearchOpen) {
+            return
+        }
+
+        // show the cached folders again and restart the background recheck, it would overwrite them with stale data otherwise
+        mIsGettingDirs = false
+        getDirectories()
+        setupLatestMediaId()
     }
 
     // The folder list of the last session is painted right away, the scan replaces it a moment later.
@@ -1280,6 +1304,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     private fun gotDirectories(newDirs: ArrayList<Directory>) {
         mIsGettingDirs = false
         mShouldStopFetching = false
+        val scanId = mScanId.incrementAndGet()
 
         // if hidden item showing is disabled but all Favorite items are hidden, hide the Favorites folder
         if (!config.shouldShowHidden) {
@@ -1379,7 +1404,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         )
         // a folder which is not in the list yet: read it and add it right away
         fun scanUncachedFolder(folder: String): Boolean {
-            if (mShouldStopFetching || isDestroyed || isFinishing) {
+            if (mShouldStopFetching || scanId != mScanId.get() || isDestroyed || isFinishing) {
                 return false
             }
 
@@ -1469,7 +1494,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
 
         try {
             for (directory in cachedToCheck) {
-                if (mShouldStopFetching || isDestroyed || isFinishing) {
+                if (mShouldStopFetching || scanId != mScanId.get() || isDestroyed || isFinishing) {
                     return
                 }
 
@@ -1499,6 +1524,11 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                     dateTakens = dateTakens,
                     android11Files = android11Files
                 )
+
+                // a superseded scan gets partial results, using them would drop valid cached items
+                if (mShouldStopFetching || scanId != mScanId.get() || mLastMediaFetcher?.shouldStop == true) {
+                    return
+                }
 
                 val newDir = if (curMedia.isEmpty()) {
                     if (directory.path != tempFolderPath) {
@@ -1546,7 +1576,17 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                     }.start()
                 }
 
-                if (!directory.isRecycleBin()) {
+                if (directory.areFavorites()) {
+                    // favorites are a view over files of other folders, never delete their cached rows from here
+                    getCachedMedia(directory.path, getVideosOnly, getImagesOnly) {
+                        it.forEach {
+                            val path = (it as? Medium)?.path
+                            if (path != null && !favoritePaths.contains(path) && getDoesFilePathExist(path)) {
+                                mediaDB.updateFavorite(path, false)
+                            }
+                        }
+                    }
+                } else if (!directory.isRecycleBin()) {
                     getCachedMedia(directory.path, getVideosOnly, getImagesOnly) {
                         val mediaToDelete = ArrayList<Medium>()
                         it.forEach {

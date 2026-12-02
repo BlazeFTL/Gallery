@@ -1375,7 +1375,8 @@ object FastScanner {
                 lastAwayMs = if (backgroundSince > 0L) System.currentTimeMillis() - backgroundSince else Long.MAX_VALUE
                 ScanLog.add("foreground: away ${if (lastAwayMs == Long.MAX_VALUE) -1L else lastAwayMs} ms, watching=$watching, folders=${index.dirs.size}")
                 appContext = context.applicationContext
-                if (!watching) {
+                // nothing is watched while the own scanner is off, the MediaStore delta does that job
+                if (!watching && isEnabled(context)) {
                     startWatching(context.applicationContext)
                 }
             }

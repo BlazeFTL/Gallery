@@ -99,6 +99,7 @@ import org.fossify.gallery.helpers.MAX_COLUMN_COUNT
 import org.fossify.gallery.helpers.MediaFetcher
 import java.util.concurrent.ConcurrentHashMap
 import org.fossify.gallery.helpers.FastScanner
+import org.fossify.gallery.helpers.MediaStoreDelta
 import org.fossify.gallery.helpers.MediaCache
 import org.fossify.gallery.helpers.PendingRemovals
 import org.fossify.gallery.helpers.PATH
@@ -197,9 +198,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             padBottomImeAndSystem = listOf(binding.mediaGrid)
         )
 
-        if (mShowAll) {
-            registerFileUpdateListener()
-        }
+        registerFileUpdateListener()
 
         binding.mediaEmptyTextPlaceholder2.setOnClickListener {
             showFilterMediaDialog()
@@ -256,6 +255,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
         refreshMenuItems()
         scrollToLastViewedItem()
+        checkNewMedia()
 
         binding.mediaFastscroller.updateColors(primaryColor)
         binding.mediaRefreshLayout.isEnabled = config.enablePullToRefresh
@@ -326,8 +326,9 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             config.temporarilyShowHidden = false
             config.tempSkipDeleteConfirmation = false
             config.tempSkipRecycleBin = false
-            unregisterFileUpdateListener()
         }
+
+        unregisterFileUpdateListener()
 
         if (mFavoritesOnly) {
             favoritesOnly = false
@@ -739,25 +740,47 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                     startAsyncTask()
                 }
             } else {
-                getCachedMedia(
-                    mPath,
-                    mIsGetVideoIntent && !mIsGetImageIntent,
-                    mIsGetImageIntent && !mIsGetVideoIntent
-                ) {
-                    if (it.isEmpty()) {
-                        runOnUiThread {
-                            binding.mediaRefreshLayout.isRefreshing = true
+                ensureBackgroundThread {
+                    MediaStoreDelta.apply(applicationContext)
+                    getCachedMedia(
+                        mPath,
+                        mIsGetVideoIntent && !mIsGetImageIntent,
+                        mIsGetImageIntent && !mIsGetVideoIntent
+                    ) {
+                        if (it.isEmpty()) {
+                            runOnUiThread {
+                                binding.mediaRefreshLayout.isRefreshing = true
+                            }
+                        } else {
+                            gotMedia(it, true)
+                            mIsGettingMedia = true
                         }
-                    } else {
-                        gotMedia(it, true)
-                        mIsGettingMedia = true
+                        startAsyncTask()
                     }
-                    startAsyncTask()
                 }
             }
         }
 
         mLoadedInitialPhotos = true
+    }
+
+    override fun onNewMediaCached(changedFolders: Set<String>) {
+        val isRandomSorting = config.getFolderSorting(mPath) and SORT_BY_RANDOM != 0
+        if (isRandomSorting || mLastSearchedText.isNotEmpty()) {
+            return
+        }
+
+        if (mShowAll || changedFolders.any { it.equals(mPath, true) }) {
+            getCachedMedia(
+                mPath,
+                mIsGetVideoIntent && !mIsGetImageIntent,
+                mIsGetImageIntent && !mIsGetVideoIntent
+            ) {
+                if (it.isNotEmpty()) {
+                    gotMedia(it, true)
+                }
+            }
+        }
     }
 
     // Files deleted a moment ago must not come back through a scan that started before the delete.
