@@ -119,6 +119,7 @@ import org.fossify.gallery.helpers.AlbumItemAnimator
 import org.fossify.gallery.helpers.DIRECTORY
 import org.fossify.gallery.helpers.DirSummaryData
 import org.fossify.gallery.helpers.DirectoryCache
+import org.fossify.gallery.helpers.ScanLog
 import org.fossify.gallery.helpers.GET_ANY_INTENT
 import org.fossify.gallery.helpers.GET_IMAGE_INTENT
 import org.fossify.gallery.helpers.GET_VIDEO_INTENT
@@ -412,6 +413,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         super.onPause()
         FastScanner.removeChangeListener(this)
         FastScanner.onBackground()
+        Thread { ScanLog.dump() }.start()
         binding.directoriesRefreshLayout.isRefreshing = false
         mIsGettingDirs = false
         storeStateVariables()
@@ -1747,6 +1749,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         val startedAt = System.currentTimeMillis()
 
         val warm = FastScanner.isWarm(this)
+        ScanLog.add("load $generation: warm=$warm fullWalk=$fullWalk")
         val snapshotSignature = directorySnapshotSignature(getImagesOnly, getVideosOnly)
         val newDirs = ArrayList<Directory>()
 
@@ -1792,8 +1795,11 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                 { FastScanner.quickRefreshFolders(this) },
                 { FastScanner.reconcileMediaStore(this, true) }
             )
-            for (stage in stages) {
-                if (stage()) {
+            for ((number, stage) in stages.withIndex()) {
+                val stageStartedAt = System.currentTimeMillis()
+                val hit = stage()
+                ScanLog.add("load $generation: stage ${number + 1} found=$hit in ${System.currentTimeMillis() - stageStartedAt} ms")
+                if (hit) {
                     if (isDestroyed || isFinishing) {
                         return
                     }
@@ -1836,7 +1842,10 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             val appContext = applicationContext
             Thread {
                 try {
-                    if (FastScanner.refresh(appContext, false) > 0 && !isDestroyed && !isFinishing) {
+                    val walkStartedAt = System.currentTimeMillis()
+                    val found = FastScanner.refresh(appContext, false)
+                    ScanLog.add("load $generation: walk found $found in ${System.currentTimeMillis() - walkStartedAt} ms")
+                    if (found > 0 && !isDestroyed && !isFinishing) {
                         runOnUiThread { onStorageChanged() }
                     }
                 } catch (ignored: Throwable) {

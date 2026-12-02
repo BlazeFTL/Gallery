@@ -106,6 +106,11 @@ object FastScanner {
         Thread(runnable, "FastScannerWalk").apply { isDaemon = true }
     }
     private val walkQueued = AtomicBoolean(false)
+    private val reconcileWorker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "FastScannerReconcile").apply { isDaemon = true }
+    }
+    private val storeEvents = java.util.concurrent.atomic.AtomicInteger()
+    private val dirEvents = java.util.concurrent.atomic.AtomicInteger()
     private val msSyncLock = Any()
     private val reconcileLock = ReentrantLock()
 
@@ -197,7 +202,10 @@ object FastScanner {
         val appContext = context.applicationContext
         walkWorker.execute {
             try {
-                if (isEnabled(appContext) && refresh(appContext, false) > 0) {
+                val startedAt = System.currentTimeMillis()
+                val found = if (isEnabled(appContext)) refresh(appContext, false) else 0
+                ScanLog.add("background walk: $found changes in ${System.currentTimeMillis() - startedAt} ms")
+                if (found > 0) {
                     mainHandler.post { listeners.values.forEach { it.onChanged(emptySet()) } }
                 }
             } catch (ignored: Throwable) {
@@ -396,57 +404,88 @@ object FastScanner {
             }
 
             // the generation alone is not trusted: whatever was added or changed in the last seconds is asked for too
-            clauses.add("${Images.Media.DATE_ADDED} >= ?")
-            args.add(since)
-            clauses.add("${Images.Media.DATE_MODIFIED} >= ?")
-            args.add(since)
-
-            val projection = arrayOf(Images.Media.DATA, Images.Media.SIZE, Images.Media.DATE_MODIFIED, Images.Media.DATE_TAKEN)
-            val selection = clauses.joinToString(" OR ")
-            appContext.contentResolver.query(Files.getContentUri("external"), projection, selection, args.toTypedArray(), null)?.use { cursor ->
-                val dataIndex = cursor.getColumnIndexOrThrow(Images.Media.DATA)
-                val sizeIndex = cursor.getColumnIndexOrThrow(Images.Media.SIZE)
-                val modifiedIndex = cursor.getColumnIndexOrThrow(Images.Media.DATE_MODIFIED)
-                val takenIndex = cursor.getColumnIndexOrThrow(Images.Media.DATE_TAKEN)
-                while (cursor.moveToNext()) {
-                    val path = cursor.getString(dataIndex) ?: continue
-                    val slash = path.lastIndexOf('/')
-                    if (slash <= 0) {
-                        continue
-                    }
-
-                    val name = path.substring(slash + 1)
-                    val kind = classifyMedia(name)
-                    // app private storage is never part of the index, see Walker
-                    if (kind == 0 || path.contains("/Android/data/") || path.contains("/Android/obb/")) {
-                        continue
-                    }
-
-                    // a zero size means the file is still being written, it shows up again when it is done
-                    val size = cursor.getLong(sizeIndex)
-                    if (size <= 0L) {
-                        continue
-                    }
-
-                    val dir = path.substring(0, slash)
-                    val modified = cursor.getLong(modifiedIndex) * 1000L
-                    val known = dirs[dir]?.find(name)
-                    if (known != null && known.size == size && Math.abs(known.mtime - modified) < 2000L) {
-                        continue
-                    }
-
-                    val taken = cursor.getLong(takenIndex)
-                    rows.getOrPut(dir) { ArrayList() }.add(FileEntry(name, size, modified, if (taken > 0) taken else 0L, kind))
+            val dateSelection = "${Images.Media.DATE_ADDED} >= ? OR ${Images.Media.DATE_MODIFIED} >= ?"
+            val dateArgs = arrayOf(since, since)
+            var queried = false
+            if (clauses.isNotEmpty()) {
+                try {
+                    val selection = clauses.joinToString(" OR ") + " OR " + dateSelection
+                    queried = readDeltaRows(appContext, selection, (args + dateArgs).toTypedArray(), dirs, rows)
+                } catch (e: Exception) {
+                    // the generation column is not usable here: ask by time only and do not move the generation on
+                    ScanLog.add("delta query with generation failed: $e")
+                    rows.clear()
+                    generation = -1L
                 }
-            } ?: return emptySet()
+            }
+
+            if (!queried) {
+                queried = readDeltaRows(appContext, dateSelection, dateArgs, dirs, rows)
+            }
+
+            if (!queried) {
+                return emptySet()
+            }
         } catch (ignored: Exception) {
             // nothing is remembered, the same rows are asked for next time
+            ScanLog.add("delta query failed: $ignored")
             return emptySet()
         }
 
         val changed = if (rows.isEmpty()) emptySet() else mergeMediaStoreRows(appContext, rows)
+        ScanLog.add("delta: rows=${rows.values.sumOf { it.size }} folders=${rows.size} changed=${changed.size} generation=$generation")
         rememberSyncPosition(prefs, generation, nowSeconds, changed.isNotEmpty())
         return changed
+    }
+
+    /** Reads the rows of one delta query into [rows]. False when the provider gave no cursor. */
+    private fun readDeltaRows(
+        context: Context,
+        selection: String,
+        args: Array<String>,
+        dirs: Map<String, DirNode>,
+        rows: HashMap<String, ArrayList<FileEntry>>
+    ): Boolean {
+        val projection = arrayOf(Images.Media.DATA, Images.Media.SIZE, Images.Media.DATE_MODIFIED, Images.Media.DATE_TAKEN)
+        val cursor = context.contentResolver.query(Files.getContentUri("external"), projection, selection, args, null)
+            ?: return false
+        cursor.use {
+            val dataIndex = it.getColumnIndexOrThrow(Images.Media.DATA)
+            val sizeIndex = it.getColumnIndexOrThrow(Images.Media.SIZE)
+            val modifiedIndex = it.getColumnIndexOrThrow(Images.Media.DATE_MODIFIED)
+            val takenIndex = it.getColumnIndexOrThrow(Images.Media.DATE_TAKEN)
+            while (it.moveToNext()) {
+                val path = it.getString(dataIndex) ?: continue
+                val slash = path.lastIndexOf('/')
+                if (slash <= 0) {
+                    continue
+                }
+
+                val name = path.substring(slash + 1)
+                val kind = classifyMedia(name)
+                // app private storage is never part of the index, see Walker
+                if (kind == 0 || path.contains("/Android/data/") || path.contains("/Android/obb/")) {
+                    continue
+                }
+
+                // a zero size means the file is still being written, it shows up again when it is done
+                val size = it.getLong(sizeIndex)
+                if (size <= 0L) {
+                    continue
+                }
+
+                val dir = path.substring(0, slash)
+                val modified = it.getLong(modifiedIndex) * 1000L
+                val known = dirs[dir]?.find(name)
+                if (known != null && known.size == size && Math.abs(known.mtime - modified) < 2000L) {
+                    continue
+                }
+
+                val taken = it.getLong(takenIndex)
+                rows.getOrPut(dir) { ArrayList() }.add(FileEntry(name, size, modified, if (taken > 0) taken else 0L, kind))
+            }
+        }
+        return true
     }
 
     /**
@@ -509,6 +548,7 @@ object FastScanner {
         try {
             return reconcileLocked(context.applicationContext, force)
         } catch (ignored: Throwable) {
+            ScanLog.add("reconcile failed: $ignored")
             return emptySet()
         } finally {
             reconcileLock.unlock()
@@ -615,8 +655,10 @@ object FastScanner {
             changed.addAll(mergeMediaStoreRows(context, missing))
         }
 
+        val previousCount = lastMediaCount
         lastMediaCount = count
         val took = System.currentTimeMillis() - startedAt
+        ScanLog.add("reconcile: rows=$count before=$previousCount missing=${missing.values.sumOf { it.size }} removedFolders=${removedByDir.size} in $took ms")
         nextReconcileAt = System.currentTimeMillis() + maxOf(RECONCILE_MIN_GAP, took * 4)
         return changed
     }
@@ -1331,6 +1373,7 @@ object FastScanner {
             foregroundCount++
             if (foregroundCount == 1) {
                 lastAwayMs = if (backgroundSince > 0L) System.currentTimeMillis() - backgroundSince else Long.MAX_VALUE
+                ScanLog.add("foreground: away ${if (lastAwayMs == Long.MAX_VALUE) -1L else lastAwayMs} ms, watching=$watching, folders=${index.dirs.size}")
                 appContext = context.applicationContext
                 if (!watching) {
                     startWatching(context.applicationContext)
@@ -1359,11 +1402,22 @@ object FastScanner {
                 }
             }
 
-            try {
-                context.contentResolver.registerContentObserver(Files.getContentUri("external"), true, observer)
-                contentObserver = observer
-            } catch (ignored: Exception) {
+            // MediaProvider reports a new picture on the pictures and videos addresses first. The file address alone
+            // did not hear all of them, so all three are watched, like the database based flow always did.
+            var registered = 0
+            val uris = listOf(Files.getContentUri("external"), Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            for (uri in uris) {
+                try {
+                    context.contentResolver.registerContentObserver(uri, true, observer)
+                    registered++
+                } catch (ignored: Exception) {
+                }
             }
+
+            if (registered > 0) {
+                contentObserver = observer
+            }
+            ScanLog.add("observer registered on $registered addresses")
         }
 
         scheduleSyncWatchers()
@@ -1391,7 +1445,13 @@ object FastScanner {
         toStop.forEach { it.stopWatching() }
     }
 
+    /** Events of the next moments come from this app itself (the trace file), they are not looked at. */
+    fun muteMediaStore(millis: Long) {
+        suppressMediaStoreUntil = maxOf(suppressMediaStoreUntil, System.currentTimeMillis() + millis)
+    }
+
     private fun onMediaStoreChanged() {
+        storeEvents.incrementAndGet()
         if (System.currentTimeMillis() < suppressMediaStoreUntil) {
             return
         }
@@ -1401,6 +1461,7 @@ object FastScanner {
     }
 
     private fun onDirectoryEvent(dir: String) {
+        dirEvents.incrementAndGet()
         dirtyDirs.add(dir)
         scheduleFlush()
     }
@@ -1428,6 +1489,7 @@ object FastScanner {
 
         val changed = HashSet<String>()
         val fast = isEnabled(context)
+        ScanLog.add("flush: folders=${dirs.size} folderEvents=${dirEvents.getAndSet(0)} storeEvents=${storeEvents.getAndSet(0)} storeDirty=$mediaStoreDirty")
         if (fast && dirs.isNotEmpty()) {
             // an event says the folder changed. Its timestamp is not asked first: the file system can keep serving the
             // old one for many seconds after a move or a delete done by another app
@@ -1443,13 +1505,25 @@ object FastScanner {
             if (fast) {
                 changed.addAll(syncWithMediaStore(context))
                 changed.addAll(quickRefreshDirs(context))
-                changed.addAll(reconcileWithMediaStore(context, true))
             }
         }
 
         if (changed.isNotEmpty() || unknown) {
             val result: Set<String> = if (unknown) emptySet() else changed
             mainHandler.post { listeners.values.forEach { it.onChanged(result) } }
+        }
+
+        // the full comparison with MediaStore can take a while: it has its own thread and tells the screens when done
+        if (unknown && fast) {
+            reconcileWorker.execute {
+                try {
+                    val reconciled = reconcileWithMediaStore(context, true)
+                    if (reconciled.isNotEmpty()) {
+                        mainHandler.post { listeners.values.forEach { it.onChanged(reconciled) } }
+                    }
+                } catch (ignored: Throwable) {
+                }
+            }
         }
 
         // something changed that no watcher reported: look at the rest of the storage once in a while
@@ -1674,4 +1748,37 @@ object PendingRemovals {
     }
 
     fun contains(path: String) = paths.isNotEmpty() && paths.contains(path.lowercase())
+}
+
+/**
+ * Short timing trace of the scanner and of the folder list loads. It is kept in memory and written to
+ * Download/GalleryScan.txt when the app goes to the background, so a slow load can be looked at afterwards.
+ */
+object ScanLog {
+    private val lines = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val format = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+
+    fun add(message: String) {
+        try {
+            val time = synchronized(format) { format.format(java.util.Date()) }
+            lines.add("$time [${Thread.currentThread().name}] $message")
+            while (lines.size > 600) {
+                lines.poll()
+            }
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    fun dump() {
+        try {
+            if (lines.isEmpty()) {
+                return
+            }
+
+            val directory = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+            FastScanner.muteMediaStore(4000L)
+            File(directory, "GalleryScan.txt").writeText(lines.joinToString("\n") + "\n")
+        } catch (ignored: Throwable) {
+        }
+    }
 }
