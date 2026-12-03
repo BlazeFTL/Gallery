@@ -21,11 +21,6 @@ class Config(context: Context) : BaseConfig(context) {
         fun newInstance(context: Context) = Config(context)
     }
 
-    // the own file system scanner is off: folders come from the MediaStore delta (MediaStoreDelta) and the normal scan
-    var useFastScanner: Boolean
-        get() = prefs.getBoolean(USE_FAST_SCANNER, false)
-        set(use) = prefs.edit().putBoolean(USE_FAST_SCANNER, use).apply()
-
     var lastMediaStoreGeneration: Long
         get() = prefs.getLong(LAST_MEDIA_STORE_GENERATION, -1L)
         set(lastMediaStoreGeneration) = prefs.edit().putLong(LAST_MEDIA_STORE_GENERATION, lastMediaStoreGeneration).apply()

@@ -4,7 +4,6 @@ import org.fossify.commons.helpers.*
 
 // shared preferences
 const val DIRECTORY_SORT_ORDER = "directory_sort_order"
-const val USE_FAST_SCANNER = "use_fast_scanner"
 const val LAST_MEDIA_STORE_GENERATION = "last_media_store_generation"
 const val LAST_MEDIA_STORE_CHECK = "last_media_store_check"
 const val GROUP_FOLDER_PREFIX = "group_folder_"

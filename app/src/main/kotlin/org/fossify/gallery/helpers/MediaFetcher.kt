@@ -36,16 +36,6 @@ class MediaFetcher(val context: Context) {
             return ArrayList()
         }
 
-        if (curPath != FAVORITES && curPath != RECYCLE_BIN && !context.isPathOnOTG(curPath) && FastScanner.isEnabled(context)) {
-            try {
-                return getFilesFromNative(
-                    curPath, isPickImage, isPickVideo, getProperDateTaken, getProperFileSize,
-                    favoritePaths, getVideoDurations, dateTakens
-                )
-            } catch (ignored: Exception) {
-            }
-        }
-
         val curMedia = ArrayList<Medium>()
         if (context.isPathOnOTG(curPath)) {
             if (context.hasOTGConnected()) {
@@ -91,77 +81,7 @@ class MediaFetcher(val context: Context) {
         return curMedia
     }
 
-    private fun getFilesFromNative(
-        curPath: String, isPickImage: Boolean, isPickVideo: Boolean, getProperDateTaken: Boolean, getProperFileSize: Boolean,
-        favoritePaths: ArrayList<String>, getVideoDurations: Boolean, dateTakens: HashMap<String, Long>
-    ): ArrayList<Medium> {
-        FastScanner.refreshDir(context, curPath)
-        val media = FastScanner.getFolderMedia(context, curPath, isPickImage, isPickVideo, getProperFileSize)
-        // only the rows of this folder are needed, reading the whole table for one album is slow
-        val folderDateTakens = if (getProperDateTaken) {
-            try {
-                val rows = HashMap<String, Long>()
-                context.dateTakensDB.getDateTakensFromPath(curPath).forEach { rows[it.fullPath] = it.taken }
-                rows
-            } catch (ignored: Exception) {
-                dateTakens
-            }
-        } else {
-            dateTakens
-        }
-        val favorites = if (favoritePaths.isEmpty()) null else favoritePaths.toHashSet()
-        var storedMedia: Map<String, Medium>? = null
-        for (medium in media) {
-            if (shouldStop) {
-                break
-            }
-
-            if (favorites != null && favorites.contains(medium.path)) {
-                medium.isFavorite = true
-            }
-
-            if (getProperDateTaken) {
-                folderDateTakens[medium.path]?.let { medium.taken = it }
-            }
-
-            if (getVideoDurations && medium.isVideo()) {
-                // reading a duration opens the file, so every video is read once per change and then remembered
-                val durationKey = "${medium.path}|${medium.modified}"
-                var duration = VideoDurationCache.durations[durationKey]
-                if (duration == null) {
-                    if (storedMedia == null) {
-                        storedMedia = try {
-                            context.mediaDB.getMediaFromPath(curPath).associateBy { it.path }
-                        } catch (ignored: Exception) {
-                            emptyMap()
-                        }
-                    }
-
-                    val stored = storedMedia?.get(medium.path)
-                    duration = if (stored != null && stored.modified == medium.modified && stored.videoDuration > 0) {
-                        stored.videoDuration
-                    } else {
-                        context.getDuration(medium.path) ?: 0
-                    }
-                    VideoDurationCache.durations[durationKey] = duration
-                }
-                medium.videoDuration = duration
-            }
-        }
-
-        sortMedia(media, context.config.getFolderSorting(curPath))
-        return media
-    }
-
     fun getFoldersToScan(): ArrayList<String> {
-        if (FastScanner.isEnabled(context)) {
-            try {
-                FastScanner.refreshIfStale(context)
-                return FastScanner.getVisibleFolders(context)
-            } catch (ignored: Exception) {
-            }
-        }
-
         return try {
             val OTGPath = context.config.OTGPath
             val folders = getLatestFileFolders()
@@ -690,7 +610,7 @@ class MediaFetcher(val context: Context) {
 
     fun getFolderDateTakens(folder: String): HashMap<String, Long> {
         val dateTakens = HashMap<String, Long>()
-        if (folder != FAVORITES && !FastScanner.isEnabled(context)) {
+        if (folder != FAVORITES) {
             val projection = arrayOf(
                 Images.Media.DISPLAY_NAME,
                 Images.Media.DATE_TAKEN
@@ -731,17 +651,6 @@ class MediaFetcher(val context: Context) {
 
     fun getDateTakens(): HashMap<String, Long> {
         val dateTakens = HashMap<String, Long>()
-        if (FastScanner.isEnabled(context)) {
-            // the native index keeps MediaStore values, only the own database has to be applied on top
-            try {
-                context.dateTakensDB.getAllDateTakens().forEach {
-                    dateTakens[it.fullPath] = it.taken
-                }
-            } catch (ignored: Exception) {
-            }
-            return dateTakens
-        }
-
         val projection = arrayOf(
             Images.Media.DATA,
             Images.Media.DATE_TAKEN
@@ -774,7 +683,7 @@ class MediaFetcher(val context: Context) {
 
     fun getFolderLastModifieds(folder: String): HashMap<String, Long> {
         val lastModifieds = HashMap<String, Long>()
-        if (folder != FAVORITES && !FastScanner.isEnabled(context)) {
+        if (folder != FAVORITES) {
             val projection = arrayOf(
                 Images.Media.DISPLAY_NAME,
                 Images.Media.DATE_MODIFIED
@@ -801,10 +710,6 @@ class MediaFetcher(val context: Context) {
 
     fun getLastModifieds(): HashMap<String, Long> {
         val lastModifieds = HashMap<String, Long>()
-        if (FastScanner.isEnabled(context)) {
-            return lastModifieds
-        }
-
         val projection = arrayOf(
             Images.Media.DATA,
             Images.Media.DATE_MODIFIED
@@ -1007,8 +912,4 @@ class MediaFetcher(val context: Context) {
         }
         return context.getString(stringId)
     }
-}
-
-private object VideoDurationCache {
-    val durations = java.util.concurrent.ConcurrentHashMap<String, Int>()
 }

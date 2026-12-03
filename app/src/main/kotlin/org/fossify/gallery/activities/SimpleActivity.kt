@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore.Images
 import android.provider.MediaStore.Video
 import android.view.WindowManager
@@ -25,24 +26,41 @@ open class SimpleActivity : BaseSimpleActivity() {
 
     companion object {
         private const val MEDIA_CHANGE_DEBOUNCE = 300L
+
+        // a long copy fires change events without a pause, the screen must not wait for the end of it
+        private const val MEDIA_CHANGE_MAX_WAIT = 1500L
     }
 
     private var dialog: AlertDialog? = null
 
     private val mediaChangeHandler = Handler(Looper.getMainLooper())
+    private var firstPendingChangeMs = 0L
     private val observer = object : ContentObserver(null) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
             super.onChange(selfChange, uri)
-            // a single capture fires several change events, wait for them to settle
-            mediaChangeHandler.removeCallbacksAndMessages(null)
-            mediaChangeHandler.postDelayed({ checkNewMedia() }, MEDIA_CHANGE_DEBOUNCE)
+            mediaChangeHandler.post { scheduleMediaCheck() }
         }
+    }
+
+    // a single capture fires several change events, wait for them to settle, but never longer than the max wait
+    private fun scheduleMediaCheck() {
+        val now = SystemClock.uptimeMillis()
+        if (firstPendingChangeMs == 0L) {
+            firstPendingChangeMs = now
+        }
+
+        val delay = if (now - firstPendingChangeMs >= MEDIA_CHANGE_MAX_WAIT) 0L else MEDIA_CHANGE_DEBOUNCE
+        mediaChangeHandler.removeCallbacksAndMessages(null)
+        mediaChangeHandler.postDelayed({
+            firstPendingChangeMs = 0L
+            checkNewMedia()
+        }, delay)
     }
 
     // caches media added since the last check and lets the activity show them right away
     protected fun checkNewMedia() {
         ensureBackgroundThread {
-            val changedFolders = MediaStoreDelta.apply(applicationContext)
+            val changedFolders = MediaStoreDelta.apply(applicationContext, sweep = true)
             runOnUiThread {
                 if (isDestroyed || isFinishing) {
                     return@runOnUiThread
@@ -134,6 +152,7 @@ open class SimpleActivity : BaseSimpleActivity() {
         try {
             contentResolver.unregisterContentObserver(observer)
             mediaChangeHandler.removeCallbacksAndMessages(null)
+            firstPendingChangeMs = 0L
         } catch (ignored: Exception) {
         }
     }
