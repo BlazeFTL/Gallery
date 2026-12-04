@@ -3,6 +3,9 @@ package org.fossify.gallery.activities
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore.Images
 import android.provider.MediaStore.Video
 import android.view.WindowManager
@@ -14,28 +17,63 @@ import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.commons.helpers.isPiePlus
 import org.fossify.gallery.R
 import org.fossify.gallery.dialogs.StoragePermissionRequiredDialog
-import org.fossify.gallery.extensions.addPathToDB
 import org.fossify.gallery.extensions.applyExpressivePopupTheme
 import org.fossify.gallery.extensions.config
-import org.fossify.gallery.extensions.updateDirectoryPath
+import org.fossify.gallery.helpers.MediaStoreDelta
 import org.fossify.gallery.helpers.getPermissionsToRequest
 
 open class SimpleActivity : BaseSimpleActivity() {
 
+    companion object {
+        private const val MEDIA_CHANGE_DEBOUNCE = 300L
+
+        // a long copy fires change events without a pause, the screen must not wait for the end of it
+        private const val MEDIA_CHANGE_MAX_WAIT = 1500L
+    }
+
     private var dialog: AlertDialog? = null
 
+    private val mediaChangeHandler = Handler(Looper.getMainLooper())
+    private var firstPendingChangeMs = 0L
     private val observer = object : ContentObserver(null) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
             super.onChange(selfChange, uri)
-            if (uri != null) {
-                val path = getRealPathFromURI(uri)
-                if (path != null) {
-                    updateDirectoryPath(path.getParentPath())
-                    addPathToDB(path)
+            mediaChangeHandler.post { scheduleMediaCheck() }
+        }
+    }
+
+    // a single capture fires several change events, wait for them to settle, but never longer than the max wait
+    private fun scheduleMediaCheck() {
+        val now = SystemClock.uptimeMillis()
+        if (firstPendingChangeMs == 0L) {
+            firstPendingChangeMs = now
+        }
+
+        val delay = if (now - firstPendingChangeMs >= MEDIA_CHANGE_MAX_WAIT) 0L else MEDIA_CHANGE_DEBOUNCE
+        mediaChangeHandler.removeCallbacksAndMessages(null)
+        mediaChangeHandler.postDelayed({
+            firstPendingChangeMs = 0L
+            checkNewMedia()
+        }, delay)
+    }
+
+    // caches media added since the last check and lets the activity show them right away
+    protected fun checkNewMedia() {
+        ensureBackgroundThread {
+            val changedFolders = MediaStoreDelta.apply(applicationContext, sweep = true)
+            runOnUiThread {
+                if (isDestroyed || isFinishing) {
+                    return@runOnUiThread
+                }
+
+                if (changedFolders.isNotEmpty()) {
+                    onNewMediaCached(changedFolders)
                 }
             }
         }
     }
+
+    protected open fun onNewMediaCached(changedFolders: Set<String>) {}
 
     override fun getAppIconIDs() = arrayListOf(
         R.mipmap.ic_launcher_red,
@@ -113,6 +151,8 @@ open class SimpleActivity : BaseSimpleActivity() {
     protected fun unregisterFileUpdateListener() {
         try {
             contentResolver.unregisterContentObserver(observer)
+            mediaChangeHandler.removeCallbacksAndMessages(null)
+            firstPendingChangeMs = 0L
         } catch (ignored: Exception) {
         }
     }

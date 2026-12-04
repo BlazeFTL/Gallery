@@ -78,6 +78,9 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            if (hasSigningVars()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         release {
             isMinifyEnabled = enableR8

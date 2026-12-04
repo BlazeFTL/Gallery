@@ -21,10 +21,13 @@ class Config(context: Context) : BaseConfig(context) {
         fun newInstance(context: Context) = Config(context)
     }
 
-    // the Rust scanner is used when available, this is an escape hatch back to the MediaStore based scanner
-    var useFastScanner: Boolean
-        get() = prefs.getBoolean(USE_FAST_SCANNER, true)
-        set(use) = prefs.edit().putBoolean(USE_FAST_SCANNER, use).apply()
+    var lastMediaStoreGeneration: Long
+        get() = prefs.getLong(LAST_MEDIA_STORE_GENERATION, -1L)
+        set(lastMediaStoreGeneration) = prefs.edit().putLong(LAST_MEDIA_STORE_GENERATION, lastMediaStoreGeneration).apply()
+
+    var lastMediaStoreCheck: Long
+        get() = prefs.getLong(LAST_MEDIA_STORE_CHECK, 0L)
+        set(lastMediaStoreCheck) = prefs.edit().putLong(LAST_MEDIA_STORE_CHECK, lastMediaStoreCheck).apply()
 
     // folder path (lowercase) -> sorting, for folders using "Use for this folder only"
     fun getFolderSortingOverrides(): Map<String, Int> {

@@ -97,10 +97,8 @@ import org.fossify.gallery.helpers.GridSpacingItemDecoration
 import org.fossify.gallery.helpers.IS_IN_RECYCLE_BIN
 import org.fossify.gallery.helpers.MAX_COLUMN_COUNT
 import org.fossify.gallery.helpers.MediaFetcher
-import java.util.concurrent.ConcurrentHashMap
-import org.fossify.gallery.helpers.FastScanner
-import org.fossify.gallery.helpers.MediaCache
-import org.fossify.gallery.helpers.PendingRemovals
+import org.fossify.gallery.helpers.DeleteGuard
+import org.fossify.gallery.helpers.MediaStoreDelta
 import org.fossify.gallery.helpers.PATH
 import org.fossify.gallery.helpers.PICKED_PATHS
 import org.fossify.gallery.helpers.RECYCLE_BIN
@@ -130,8 +128,8 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private var mIsGetVideoIntent = false
     private var mIsGetAnyIntent = false
     private var mIsGettingMedia = false
+    private val LAST_MEDIA_CHECK_PERIOD = 3000L
     private var mReloadRequested = false
-    private val mDeleteGuard = ConcurrentHashMap<String, Long>()
     private var mAllowPickingMultiple = false
     private var mShowAll = false
     private var mLoadedInitialPhotos = false
@@ -197,9 +195,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             padBottomImeAndSystem = listOf(binding.mediaGrid)
         )
 
-        if (mShowAll) {
-            registerFileUpdateListener()
-        }
+        registerFileUpdateListener()
 
         binding.mediaEmptyTextPlaceholder2.setOnClickListener {
             showFilterMediaDialog()
@@ -215,8 +211,6 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
     override fun onResume() {
         super.onResume()
-        FastScanner.onForeground(this)
-        FastScanner.addChangeListener(this) { dirs -> onStorageChanged(dirs) }
         updateMenuColors()
         if (mStoredAnimateGifs != config.animateGifs) {
             getMediaAdapter()?.updateAnimateGifs(config.animateGifs)
@@ -256,6 +250,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
         refreshMenuItems()
         scrollToLastViewedItem()
+        checkNewMedia()
 
         binding.mediaFastscroller.updateColors(primaryColor)
         binding.mediaRefreshLayout.isEnabled = config.enablePullToRefresh
@@ -288,8 +283,6 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
     override fun onPause() {
         super.onPause()
-        FastScanner.removeChangeListener(this)
-        FastScanner.onBackground()
         (binding.mediaGrid.layoutManager as? LinearLayoutManager)?.findFirstVisibleItemPosition()?.let {
             if (it != RecyclerView.NO_POSITION) {
                 scrollPositions[mPath] = it
@@ -326,8 +319,9 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             config.temporarilyShowHidden = false
             config.tempSkipDeleteConfirmation = false
             config.tempSkipRecycleBin = false
-            unregisterFileUpdateListener()
         }
+
+        unregisterFileUpdateListener()
 
         if (mFavoritesOnly) {
             favoritesOnly = false
@@ -593,15 +587,9 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         mLastMediaHandler.removeCallbacksAndMessages(null)
         mLastMediaHandler.postDelayed({
             ensureBackgroundThread {
-                // MediaStore does not report files in hidden folders, the native check looks at folder timestamps
-                val nativeChanged = FastScanner.isEnabled(this) && when {
-                    mPath == FAVORITES || mPath == RECYCLE_BIN -> false
-                    mShowAll -> FastScanner.hasChanges(this)
-                    else -> FastScanner.refreshDir(this, mPath)
-                }
                 val mediaId = getLatestMediaId()
                 val mediaDateId = getLatestMediaByDateId()
-                if (nativeChanged || mLatestMediaId != mediaId || mLatestMediaDateId != mediaDateId) {
+                if (mLatestMediaId != mediaId || mLatestMediaDateId != mediaDateId) {
                     mLatestMediaId = mediaId
                     mLatestMediaDateId = mediaDateId
                     runOnUiThread {
@@ -611,7 +599,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                     checkLastMediaChanged()
                 }
             }
-        }, FastScanner.getPollPeriod(this))
+        }, LAST_MEDIA_CHECK_PERIOD)
     }
 
     private fun showSortingDialog() {
@@ -701,25 +689,6 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         }
     }
 
-    // files appeared or disappeared, in this folder or elsewhere
-    private fun onStorageChanged(changedDirs: Set<String>) {
-        if (isDestroyed || isFinishing) {
-            return
-        }
-
-        if (changedDirs.isEmpty() || mShowAll || mPath == FAVORITES || mPath == RECYCLE_BIN || changedDirs.contains(mPath)) {
-            getMedia()
-        }
-    }
-
-    private fun mediaCacheKey() = if (mShowAll) SHOW_ALL else mPath
-
-    private fun mediaCacheSignature(): String {
-        val key = mediaCacheKey()
-        return "${config.getFolderSorting(key)}|${config.getFolderGrouping(key)}|${config.filterMedia}|" +
-            "${config.shouldShowHidden}|${config.showThumbnailVideoDuration}|$mIsGetImageIntent|$mIsGetVideoIntent"
-    }
-
     private fun getMedia() {
         if (mIsGettingMedia) {
             // do not lose the change, load again as soon as the current load finished
@@ -729,16 +698,11 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
         mIsGettingMedia = true
         if (mLoadedInitialPhotos) {
+            checkNewMedia()
             startAsyncTask()
         } else {
-            val remembered = MediaCache.get(mediaCacheKey(), mediaCacheSignature())
-            if (remembered != null) {
-                ensureBackgroundThread {
-                    gotMedia(remembered, true)
-                    mIsGettingMedia = true
-                    startAsyncTask()
-                }
-            } else {
+            ensureBackgroundThread {
+                MediaStoreDelta.apply(applicationContext)
                 getCachedMedia(
                     mPath,
                     mIsGetVideoIntent && !mIsGetImageIntent,
@@ -760,15 +724,28 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         mLoadedInitialPhotos = true
     }
 
-    // Files deleted a moment ago must not come back through a scan that started before the delete.
-    private fun dropRecentlyDeleted(media: ArrayList<ThumbnailItem>): ArrayList<ThumbnailItem> {
-        if (mDeleteGuard.isEmpty()) {
-            return media
+    override fun onNewMediaCached(changedFolders: Set<String>) {
+        val isRandomSorting = config.getFolderSorting(mPath) and SORT_BY_RANDOM != 0
+        if (isRandomSorting || mLastSearchedText.isNotEmpty()) {
+            return
         }
 
-        val now = System.currentTimeMillis()
-        mDeleteGuard.entries.removeIf { it.value < now }
-        if (mDeleteGuard.isEmpty() || media.none { it is Medium && mDeleteGuard.containsKey(it.path) }) {
+        if (mShowAll || changedFolders.any { it.equals(mPath, true) }) {
+            getCachedMedia(
+                mPath,
+                mIsGetVideoIntent && !mIsGetImageIntent,
+                mIsGetImageIntent && !mIsGetVideoIntent
+            ) {
+                if (it.isNotEmpty()) {
+                    gotMedia(it, true)
+                }
+            }
+        }
+    }
+
+    // Files deleted a moment ago must not come back through a scan that started before the delete.
+    private fun dropRecentlyDeleted(media: ArrayList<ThumbnailItem>): ArrayList<ThumbnailItem> {
+        if (media.none { it is Medium && DeleteGuard.contains(it.path) }) {
             return media
         }
 
@@ -777,7 +754,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         media.forEach { item ->
             when {
                 item !is Medium -> pendingSection = item
-                mDeleteGuard.containsKey(item.path) -> {}
+                DeleteGuard.contains(item.path) -> {}
                 else -> {
                     pendingSection?.let { result.add(it) }
                     pendingSection = null
@@ -858,8 +835,10 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                         .filter { !newPaths.contains(it.path) }
                         .forEach {
                             if (mPath == FAVORITES && getDoesFilePathExist(it.path)) {
-                                favoritesDB.deleteFavoritePath(it.path)
-                                mediaDB.updateFavorite(it.path, false)
+                                // the fresh list can be filtered or incomplete, only drop the flag of real non-favorites
+                                if (!favoritesDB.isFavorite(it.path)) {
+                                    mediaDB.updateFavorite(it.path, false)
+                                }
                             } else {
                                 mediaDB.deleteMediumPath(it.path)
                             }
@@ -1166,9 +1145,6 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         mIsGettingMedia = false
         checkLastMediaChanged()
         mMedia = media
-        if (!isFromCache) {
-            MediaCache.put(mediaCacheKey(), mediaCacheSignature(), allMedia)
-        }
 
         runOnUiThread {
             binding.loadingIndicator.hide()
@@ -1217,110 +1193,12 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             && !skipRecycleBin
             && !filtered.first().path.startsWith(recycleBinPath)
 
-        if (FastScanner.canDeleteDirectly(this, filtered.map { it.path })) {
-            deleteFilesNatively(filtered, toRecycleBin)
-            return
-        }
-
         deleteFilesLegacy(filtered, toRecycleBin)
     }
 
-    // The UI is updated first, the files are removed in the background and report back per file.
-    // Hidden from every scan right away, so a rescan while deleting can not bring them back.
-    private fun deleteFilesNatively(filtered: ArrayList<FileDirItem>, toRecycleBin: Boolean) {
-        val paths = filtered.map { it.path }
-        val deletedPaths = paths.toHashSet()
-        val remaining = mMedia.count { it is Medium && it.path !in deletedPaths }
-        val folderPath = mPath
-        val folderEmptied = remaining == 0 && !mShowAll && folderPath != FAVORITES && folderPath != RECYCLE_BIN
-        val appContext = applicationContext
-        val binRoot = if (toRecycleBin) recycleBinPath else null
-        val deleteEmptyFolder = config.deleteEmptyFolders
-                && !FileDirItem(folderPath, folderPath.getFilenameFromPath(), true).isDownloadsFolder()
-
-        val guardUntil = System.currentTimeMillis() + 20_000L
-        paths.forEach { mDeleteGuard[it] = guardUntil }
-        MediaCache.remove(mediaCacheKey())
-        FastScanner.beginDelete(this, paths)
-        mMedia.removeAll { it is Medium && it.path in deletedPaths }
-        if (folderEmptied) {
-            PendingRemovals.add(folderPath)
-        }
-
-        Thread {
-            // written down first: when the app is killed halfway, the rest is finished on the next start
-            val journal = FastScanner.journalStart(appContext, paths, binRoot)
-            val codes = FastScanner.delete(paths, binRoot)
-            FastScanner.finishDelete(paths, codes)
-
-            val doneItems = ArrayList<String>()
-            var failedCount = 0
-            paths.forEachIndexed { index, path ->
-                if (codes.getOrElse(index) { -1 } == 0) {
-                    doneItems.add(path)
-                } else {
-                    failedCount++
-                    mDeleteGuard.remove(path)
-                }
-            }
-
-            try {
-                if (toRecycleBin) {
-                    val now = System.currentTimeMillis()
-                    doneItems.forEach { appContext.mediaDB.updateDeleted("$RECYCLE_BIN$it", now, it) }
-                } else {
-                    doneItems.forEach { appContext.deleteDBPath(it) }
-                }
-            } catch (ignored: Exception) {
-            }
-
-            FastScanner.removeFromMediaStore(appContext, doneItems)
-            FastScanner.journalDone(journal)
-            if (toRecycleBin && doneItems.isNotEmpty()) {
-                // the folder list is behind this screen: the Recycle bin entry there has to pick up the new rows
-                FastScanner.notifyChanged(this@MediaActivity)
-            }
-
-            if (folderEmptied) {
-                if (failedCount == 0) {
-                    if (deleteEmptyFolder) {
-                        FastScanner.removeDirIfEmpty(folderPath)
-                    }
-
-                    try {
-                        appContext.directoryDB.deleteDirPath(folderPath)
-                    } catch (ignored: Exception) {
-                    }
-                }
-                PendingRemovals.remove(folderPath)
-            }
-
-            // always rescan once the work is done, so the grid, section counts and failed files are right
-            Handler(Looper.getMainLooper()).post {
-                if (failedCount > 0) {
-                    appContext.toast(org.fossify.commons.R.string.unknown_error_occurred)
-                }
-
-                if (!isDestroyed && !isFinishing && mMedia.any { it is Medium }) {
-                    getMedia()
-                }
-            }
-        }.start()
-
-        if (mMedia.none { it is Medium }) {
-            if (mPath == FAVORITES) {
-                ensureBackgroundThread {
-                    directoryDB.deleteDirPath(FAVORITES)
-                }
-            }
-            finish()
-        }
-    }
-
     private fun deleteFilesLegacy(filtered: ArrayList<FileDirItem>, toRecycleBin: Boolean) {
-        val guardUntil = System.currentTimeMillis() + 20_000L
-        filtered.forEach { mDeleteGuard[it.path] = guardUntil }
-        MediaCache.remove(mediaCacheKey())
+        // hidden from every cache write right away, so a refresh while deleting can not bring the files back
+        DeleteGuard.add(filtered.map { it.path })
         if (toRecycleBin) {
             val movingItems = resources.getQuantityString(
                 org.fossify.commons.R.plurals.moving_items_into_bin,
@@ -1333,7 +1211,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                 if (it) {
                     deleteFilteredFiles(filtered)
                 } else {
-                    filtered.forEach { item -> mDeleteGuard.remove(item.path) }
+                    DeleteGuard.remove(filtered.map { item -> item.path })
                     toast(org.fossify.commons.R.string.unknown_error_occurred)
                     getMedia()
                 }
@@ -1356,7 +1234,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private fun deleteFilteredFiles(filtered: ArrayList<FileDirItem>) {
         deleteFiles(filtered) {
             if (!it) {
-                filtered.forEach { item -> mDeleteGuard.remove(item.path) }
+                DeleteGuard.remove(filtered.map { item -> item.path })
                 toast(org.fossify.commons.R.string.unknown_error_occurred)
                 getMedia()
                 return@deleteFiles

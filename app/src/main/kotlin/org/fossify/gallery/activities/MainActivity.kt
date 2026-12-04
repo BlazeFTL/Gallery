@@ -11,6 +11,7 @@ import android.provider.MediaStore.Video
 import android.view.ViewGroup
 import android.widget.RelativeLayout
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
 import androidx.recyclerview.widget.RecyclerView
 import org.fossify.commons.dialogs.CreateNewFolderDialog
 import org.fossify.commons.dialogs.FilePickerDialog
@@ -88,7 +89,6 @@ import org.fossify.gallery.dialogs.GrantAllFilesDialog
 import org.fossify.gallery.extensions.addTempFolderIfNeeded
 import org.fossify.gallery.extensions.config
 import org.fossify.gallery.extensions.createDirectoryFromMedia
-import org.fossify.gallery.extensions.createDirectoryFromSummary
 import org.fossify.gallery.extensions.deleteDBPath
 import org.fossify.gallery.extensions.directoryDB
 import org.fossify.gallery.extensions.getCachedDirectories
@@ -117,8 +117,6 @@ import org.fossify.gallery.extensions.updateDBDirectory
 import org.fossify.gallery.extensions.updateWidgets
 import org.fossify.gallery.helpers.AlbumItemAnimator
 import org.fossify.gallery.helpers.DIRECTORY
-import org.fossify.gallery.helpers.DirSummaryData
-import org.fossify.gallery.helpers.DirectoryCache
 import org.fossify.gallery.helpers.GET_ANY_INTENT
 import org.fossify.gallery.helpers.GET_IMAGE_INTENT
 import org.fossify.gallery.helpers.GET_VIDEO_INTENT
@@ -131,8 +129,8 @@ import org.fossify.gallery.helpers.LOCATION_INTERNAL
 import org.fossify.gallery.helpers.MAX_COLUMN_COUNT
 import org.fossify.gallery.helpers.MONTH_MILLISECONDS
 import org.fossify.gallery.helpers.MediaFetcher
-import org.fossify.gallery.helpers.FastScanner
-import org.fossify.gallery.helpers.PendingRemovals
+import org.fossify.gallery.helpers.DeleteGuard
+import org.fossify.gallery.helpers.MediaStoreDelta
 import org.fossify.gallery.helpers.PICKED_PATHS
 import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.SET_WALLPAPER_INTENT
@@ -156,6 +154,7 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicInteger
 import org.fossify.gallery.extensions.applyExpressivePopup
 
 class MainActivity : SimpleActivity(), DirectoryOperationsListener {
@@ -164,6 +163,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     companion object {
         private const val PICK_MEDIA = 2
         private const val PICK_WALLPAPER = 3
+        private const val LAST_MEDIA_CHECK_PERIOD = 3000L
     }
 
     private var mIsPickImageIntent = false
@@ -175,18 +175,15 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     private var mAllowPickingMultiple = false
     private var mIsThirdPartyIntent = false
     private var mIsGettingDirs = false
+    private val mScanId = AtomicInteger()
     private var mLoadedInitialPhotos = false
-    private var mPaintedSnapshot = false
     private var mShouldStopFetching = false
+    private var mReloadRequested = false
+    private var mGetDirsStartedAt = 0L
     private var mWasDefaultFolderChecked = false
     private var mWasMediaManagementPromptShown = false
     private var mLatestMediaId = 0L
     private var mLatestMediaDateId = 0L
-    private var mForceFullScan = false
-    private var mReloadRequested = false
-    private var mFullWalkPending = true
-    private var mGetDirsStartedAt = 0L
-    private val mDirsGeneration = java.util.concurrent.atomic.AtomicInteger()
 
     // used at "Group direct subfolders" for navigation
     private var mCurrentPathPrefix = ""
@@ -250,12 +247,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             padBottomImeAndSystem = listOf(binding.directoriesGrid)
         )
 
-        binding.directoriesRefreshLayout.setOnRefreshListener {
-            // pulling down looks at every folder of the storage, the folders that matter most show up first
-            mForceFullScan = true
-            mFullWalkPending = true
-            getDirectories()
-        }
+        binding.directoriesRefreshLayout.setOnRefreshListener { getDirectories() }
         storeStateVariables()
         checkWhatsNewDialog()
         setupLatestMediaId()
@@ -290,36 +282,8 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             launchSearchActivity()
         }
 
-        // the albums of the last session are on screen before permissions, database or scans are touched
-        paintEarly()
-
         // just request the permission, tryLoadGallery will then trigger in onResume
         handleMediaPermissions()
-    }
-
-    private fun paintEarly() {
-        if (config.showAll || !hasAllPermissions(getPermissionsToRequest())) {
-            return
-        }
-
-        val getImages = mIsPickImageIntent || mIsGetImageContentIntent
-        val getVideos = mIsPickVideoIntent || mIsGetVideoContentIntent
-        try {
-            setupLayoutManager()
-            paintDirectorySnapshot(getImages && !getVideos, getVideos && !getImages)
-        } catch (ignored: Exception) {
-        }
-    }
-
-    // albums that were just emptied or deleted vanish at once, before any scan has run
-    private fun dropPendingRemovalsFromGrid() {
-        val adapter = getRecyclerAdapter() ?: return
-        val current = adapter.dirs
-        val kept = current.filter { !PendingRemovals.contains(it.path) }
-        if (kept.size != current.size) {
-            mDirs.removeAll { PendingRemovals.contains(it.path) }
-            adapter.updateDirs(ArrayList(kept))
-        }
     }
 
     private fun handleMediaPermissions(callback: (() -> Unit)? = null) {
@@ -339,8 +303,6 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
 
     override fun onResume() {
         super.onResume()
-        FastScanner.onForeground(this)
-        FastScanner.addChangeListener(this) { onStorageChanged() }
         updateMenuColors()
         config.isThirdPartyIntent = false
         mDateFormat = config.dateFormat
@@ -392,13 +354,11 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
 
         if (!binding.mainMenu.isSearchOpen) {
             refreshMenuItems()
-            // coming back from another app: look at the whole storage again. Coming back from an album of this
-            // app, the folders that matter most are enough.
-            if (FastScanner.lastAwayMs > 1500L) {
-                mFullWalkPending = true
-            }
-            dropPendingRemovalsFromGrid()
             tryLoadGallery()
+        }
+
+        if (hasAllPermissions(getPermissionsToRequest())) {
+            checkNewMedia()
         }
 
         if (config.searchAllFilesByDefault) {
@@ -410,8 +370,6 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
 
     override fun onPause() {
         super.onPause()
-        FastScanner.removeChangeListener(this)
-        FastScanner.onBackground()
         binding.directoriesRefreshLayout.isRefreshing = false
         mIsGettingDirs = false
         storeStateVariables()
@@ -681,21 +639,10 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         }
     }
 
-    // a folder, photo or album was added, removed or changed: files, other apps or MediaStore
-    private fun onStorageChanged() {
-        if (isDestroyed || isFinishing || config.showAll || binding.mainMenu.isSearchOpen) {
-            return
-        }
-
-        if (hasAllPermissions(getPermissionsToRequest())) {
-            getDirectories()
-        }
-    }
-
     private fun getDirectories() {
         val startedAt = System.currentTimeMillis()
         if (mIsGettingDirs && startedAt - mGetDirsStartedAt < 8000L) {
-            // do not lose the change, load again as soon as the current load finished
+            // a load is just starting, ask for one more as soon as its cached list is on screen
             mReloadRequested = true
             return
         }
@@ -706,55 +653,27 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         val getImages = mIsPickImageIntent || mIsGetImageContentIntent
         val getVideos = mIsPickVideoIntent || mIsGetVideoContentIntent
 
-        if (mLoadedInitialPhotos && FastScanner.isEnabled(this) && FastScanner.isWarm(this)) {
-            // the list that is on screen is the starting point, no database round trip before the first update
-            val known = ArrayList(mDirs)
-            ensureBackgroundThread {
-                gotDirectories(addTempFolderIfNeeded(known))
+        ensureBackgroundThread {
+            // cache whatever was added since the last check first, so new media shows up together with the cached folders
+            MediaStoreDelta.apply(applicationContext)
+            getCachedDirectories(getVideos && !getImages, getImages && !getVideos) {
+                gotDirectories(addTempFolderIfNeeded(it))
             }
-            return
-        }
-
-        paintDirectorySnapshot(getImages && !getVideos, getVideos && !getImages)
-        if (FastScanner.isEnabled(this)) {
-            // the scanner builds the list itself, the database round trip only delayed the first real result
-            ensureBackgroundThread {
-                val known = DirectoryCache.get(
-                    applicationContext,
-                    directorySnapshotSignature(getImages && !getVideos, getVideos && !getImages)
-                ) ?: ArrayList()
-                gotDirectories(addTempFolderIfNeeded(known))
-            }
-            return
-        }
-
-        getCachedDirectories(getVideos && !getImages, getImages && !getVideos) {
-            gotDirectories(addTempFolderIfNeeded(it))
         }
     }
 
-    // The folder list of the last session is painted right away, the scan replaces it a moment later.
-    private fun paintDirectorySnapshot(imagesOnly: Boolean, videosOnly: Boolean) {
-        if (mLoadedInitialPhotos || mPaintedSnapshot || binding.directoriesGrid.adapter != null) {
+    override fun onNewMediaCached(changedFolders: Set<String>) {
+        // while paused the cache is already up to date, onResume shows it
+        val isResumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        if (!isResumed || config.showAll || binding.mainMenu.isSearchOpen) {
             return
         }
 
-        val snapshot = DirectoryCache.get(applicationContext, directorySnapshotSignature(imagesOnly, videosOnly))
-            ?.filter { !PendingRemovals.contains(it.path) } as? ArrayList<Directory>
-        if (snapshot.isNullOrEmpty()) {
-            return
-        }
-
-        mPaintedSnapshot = true
-        val sorted = getSortedDirectories(snapshot)
-        if (config.groupDirectSubfolders) {
-            mDirs = sorted.clone() as ArrayList<Directory>
-        }
-        setupAdapter(sorted.clone() as ArrayList<Directory>)
+        // show the cached folders again and restart the background recheck, it would overwrite them with stale data otherwise
+        mIsGettingDirs = false
+        getDirectories()
+        setupLatestMediaId()
     }
-
-    private fun directorySnapshotSignature(imagesOnly: Boolean, videosOnly: Boolean) =
-        DirectoryCache.signature(applicationContext, imagesOnly, videosOnly)
 
     private fun launchSearchActivity() {
         hideKeyboard()
@@ -908,10 +827,8 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             }?.mapTo(itemsToDelete) { it.toFileDirItem(applicationContext) }
         }
 
-        if (itemsToDelete.isNotEmpty() && FastScanner.canDeleteDirectly(this, itemsToDelete.map { it.path })) {
-            deleteFoldersNatively(itemsToDelete.map { it.path }, folders)
-            return
-        }
+        // a scan that started a moment ago must not bring these files back into the cache
+        DeleteGuard.add(itemsToDelete.map { it.path })
 
         if (config.useRecycleBin && !config.tempSkipRecycleBin) {
             val pathsToDelete = ArrayList<String>()
@@ -927,64 +844,6 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         } else {
             deleteFilteredFileDirItems(itemsToDelete, folders)
         }
-    }
-
-    // The list is updated first (the albums vanish at once), files and folders are removed in the background.
-    private fun deleteFoldersNatively(paths: List<String>, folders: ArrayList<File>) {
-        val toRecycleBin = config.useRecycleBin && !config.tempSkipRecycleBin
-        val binRoot = if (toRecycleBin) recycleBinPath else null
-        val deleteEmptyFolders = config.deleteEmptyFolders
-        val appContext = applicationContext
-        val folderPaths = folders.map { it.absolutePath }
-
-        folderPaths.forEach { PendingRemovals.add(it) }
-        FastScanner.beginDelete(this, paths)
-        dropPendingRemovalsFromGrid()
-        getDirectories()
-
-        Thread {
-            val journal = FastScanner.journalStart(appContext, paths, binRoot)
-            val codes = FastScanner.delete(paths, binRoot)
-            FastScanner.finishDelete(paths, codes)
-            FastScanner.journalDone(journal)
-            val doneItems = ArrayList<String>()
-            paths.forEachIndexed { index, path ->
-                if (codes.getOrElse(index) { -1 } == 0) {
-                    doneItems.add(path)
-                }
-            }
-
-            try {
-                if (toRecycleBin) {
-                    val now = System.currentTimeMillis()
-                    doneItems.forEach { appContext.mediaDB.updateDeleted("$RECYCLE_BIN$it", now, it) }
-                } else {
-                    doneItems.forEach { appContext.deleteDBPath(it) }
-                }
-            } catch (ignored: Exception) {
-            }
-
-            FastScanner.removeFromMediaStore(appContext, doneItems)
-            folderPaths.forEach { path ->
-                if (deleteEmptyFolders && !path.isDownloadsFolder()) {
-                    FastScanner.removeDirIfEmpty(path)
-                }
-
-                if (!File(path).exists()) {
-                    try {
-                        appContext.directoryDB.deleteDirPath(path)
-                    } catch (ignored: Exception) {
-                    }
-                }
-                PendingRemovals.remove(path)
-            }
-
-            runOnUiThread {
-                if (!isDestroyed && !isFinishing) {
-                    getDirectories()
-                }
-            }
-        }.start()
     }
 
     private fun deleteFilteredFileDirItems(
@@ -1278,6 +1137,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     private fun gotDirectories(newDirs: ArrayList<Directory>) {
         mIsGettingDirs = false
         mShouldStopFetching = false
+        val scanId = mScanId.incrementAndGet()
 
         // if hidden item showing is disabled but all Favorite items are hidden, hide the Favorites folder
         if (!config.shouldShowHidden) {
@@ -1297,26 +1157,24 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
 
         var isPlaceholderVisible = dirs.isEmpty()
 
-        val fastScan = FastScanner.isEnabled(this)
-
-        // the cached list is only for the first paint, on later reloads the fast scan result comes in a moment
-        // and showing stale cached folders first would make removed albums flash up again
-        if ((!fastScan || !mLoadedInitialPhotos) && !((fastScan || mPaintedSnapshot) && dirs.isEmpty())) {
-            runOnUiThread {
-                checkPlaceholderVisibility(dirs)
-                setupAdapter(dirs.clone() as ArrayList<Directory>)
-            }
+        runOnUiThread {
+            checkPlaceholderVisibility(dirs)
+            setupAdapter(dirs.clone() as ArrayList<Directory>)
         }
 
         // cached folders have been loaded, recheck folders one by one starting with the first displayed
         mLastMediaFetcher?.shouldStop = true
-        if (fastScan) {
-            try {
-                updateDirectoriesNative(dirs)
-                return
-            } catch (e: Exception) {
-                // fall back to the MediaStore based scan below
+
+        // something changed while the cached list was being read: read it again, the list on screen is already shown
+        if (mReloadRequested) {
+            mReloadRequested = false
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    mIsGettingDirs = false
+                    getDirectories()
+                }
             }
+            return
         }
 
         mLastMediaFetcher = MediaFetcher(applicationContext)
@@ -1377,7 +1235,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         )
         // a folder which is not in the list yet: read it and add it right away
         fun scanUncachedFolder(folder: String): Boolean {
-            if (mShouldStopFetching || isDestroyed || isFinishing) {
+            if (mShouldStopFetching || scanId != mScanId.get() || isDestroyed || isFinishing) {
                 return false
             }
 
@@ -1445,29 +1303,9 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             return true
         }
 
-        // new folders go first: checking every cached folder one by one takes long on a big library, a folder that
-        // was just created (a download for example) must not wait for that
-        val allFolders = try {
-            mLastMediaFetcher!!.getFoldersToScan()
-        } catch (ignored: Exception) {
-            ArrayList<String>()
-        }
-
-        val knownPaths = dirs.mapTo(HashSet()) { it.path }
-        val cachedToCheck = ArrayList(dirs)
-        for (folder in allFolders) {
-            if (folder == FAVORITES || folder == RECYCLE_BIN || knownPaths.contains(folder)) {
-                continue
-            }
-
-            if (!scanUncachedFolder(folder)) {
-                return
-            }
-        }
-
         try {
-            for (directory in cachedToCheck) {
-                if (mShouldStopFetching || isDestroyed || isFinishing) {
+            for (directory in dirs) {
+                if (mShouldStopFetching || scanId != mScanId.get() || isDestroyed || isFinishing) {
                     return
                 }
 
@@ -1497,6 +1335,11 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                     dateTakens = dateTakens,
                     android11Files = android11Files
                 )
+
+                // a superseded scan gets partial results, using them would drop valid cached items
+                if (mShouldStopFetching || scanId != mScanId.get() || mLastMediaFetcher?.shouldStop == true) {
+                    return
+                }
 
                 val newDir = if (curMedia.isEmpty()) {
                     if (directory.path != tempFolderPath) {
@@ -1544,7 +1387,17 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                     }.start()
                 }
 
-                if (!directory.isRecycleBin()) {
+                if (directory.areFavorites()) {
+                    // favorites are a view over files of other folders, never delete their cached rows from here
+                    getCachedMedia(directory.path, getVideosOnly, getImagesOnly) {
+                        it.forEach {
+                            val path = (it as? Medium)?.path
+                            if (path != null && !favoritePaths.contains(path) && getDoesFilePathExist(path)) {
+                                mediaDB.updateFavorite(path, false)
+                            }
+                        }
+                    }
+                } else if (!directory.isRecycleBin()) {
                     getCachedMedia(directory.path, getVideosOnly, getImagesOnly) {
                         val mediaToDelete = ArrayList<Medium>()
                         it.forEach {
@@ -1572,7 +1425,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         } catch (ignored: Exception) {
         }
 
-        val foldersToScan = ArrayList(allFolders)
+        val foldersToScan = mLastMediaFetcher!!.getFoldersToScan()
         foldersToScan.remove(FAVORITES)
         foldersToScan.add(0, FAVORITES)
         if (config.showRecycleBinAtFolders) {
@@ -1590,7 +1443,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             foldersToScan.remove(it.path)
         }
 
-        // the folders left over after the cached ones were checked
+        // check the remaining folders which were not cached at all yet
         for (folder in foldersToScan) {
             if (!scanUncachedFolder(folder)) {
                 return
@@ -1632,293 +1485,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
             config.everShownFolders = HashSet()
         }
 
-        DirectoryCache.put(applicationContext, directorySnapshotSignature(getImagesOnly, getVideosOnly), dirs)
         mDirs = dirs.clone() as ArrayList<Directory>
-    }
-
-    // Favorites and Recycle bin entries come from the database, not from the file system.
-    // Fresh objects every time, null when the database could not be read.
-    private fun buildSpecialDirs(
-        fetcher: MediaFetcher,
-        imagesOnly: Boolean,
-        videosOnly: Boolean,
-        getProperFileSize: Boolean
-    ): ArrayList<Directory>? {
-        return try {
-            val favoritePaths = getFavoritePaths()
-            val includedFolders = config.includedFolders
-            val albumCovers = config.parseAlbumCovers()
-            val hiddenString = getString(R.string.hidden)
-            val result = ArrayList<Directory>()
-            val specialPaths = arrayListOf(FAVORITES)
-            if (config.showRecycleBinAtFolders) {
-                specialPaths.add(RECYCLE_BIN)
-            }
-
-            for (special in specialPaths) {
-                if (special == FAVORITES && favoritePaths.isEmpty()) {
-                    continue
-                }
-
-                // only Favorites needs the date taken table, the Recycle bin rows carry their own values
-                val dateTakens = if (special == FAVORITES) fetcher.getDateTakens() else HashMap()
-                val specialMedia = fetcher.getFilesFrom(
-                    curPath = special,
-                    isPickImage = imagesOnly,
-                    isPickVideo = videosOnly,
-                    getProperDateTaken = true,
-                    getProperLastModified = true,
-                    getProperFileSize = getProperFileSize,
-                    favoritePaths = favoritePaths,
-                    getVideoDurations = false,
-                    lastModifieds = HashMap(),
-                    dateTakens = dateTakens,
-                    android11Files = null
-                )
-
-                if (specialMedia.isEmpty()) {
-                    continue
-                }
-
-                val specialDir = createDirectoryFromMedia(
-                    path = special,
-                    curMedia = specialMedia,
-                    albumCovers = albumCovers,
-                    hiddenString = hiddenString,
-                    includedFolders = includedFolders,
-                    getProperFileSize = getProperFileSize,
-                    noMediaFolders = ArrayList()
-                )
-
-                if (!isFavoritesHidden(specialDir)) {
-                    result.add(specialDir)
-                }
-            }
-            result
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    private fun isFavoritesHidden(dir: Directory) = dir.areFavorites()
-            && !config.shouldShowHidden
-            && dir.tmb.getFilenameFromPath().startsWith('.')
-
-    // Only used when the database could not be read. Copies, so nothing painted earlier is changed in place.
-    private fun cachedSpecialDirs(cachedDirs: List<Directory>): List<Directory> {
-        return cachedDirs
-            .filter { (it.areFavorites() || (it.isRecycleBin() && config.showRecycleBinAtFolders)) && it.mediaCnt > 0 }
-            .filter { !isFavoritesHidden(it) }
-            .map { it.copy() }
-    }
-
-    // Folder list straight from the in-memory index. Files that are being deleted are already hidden in it.
-    private fun buildNativeDirs(
-        imagesOnly: Boolean,
-        videosOnly: Boolean,
-        summaries: List<DirSummaryData>? = null
-    ): ArrayList<Directory> {
-        val albumCovers = config.parseAlbumCovers()
-        val hiddenString = getString(R.string.hidden)
-        val getProperFileSize = config.directorySorting and SORT_BY_SIZE != 0
-        val result = ArrayList<Directory>()
-        (summaries ?: FastScanner.getSummaries(this, imagesOnly, videosOnly)).forEach { summary ->
-            if (!PendingRemovals.contains(summary.path)) {
-                result.add(createDirectoryFromSummary(summary, albumCovers, hiddenString, getProperFileSize))
-            }
-        }
-        return result
-    }
-
-    // Rust scanner flow: one native walk (finds hidden / .nomedia trees MediaStore never indexes),
-    // folder summaries computed natively, no per-file work on the Kotlin side.
-    private fun updateDirectoriesNative(cachedDirs: ArrayList<Directory>) {
-        val forceDateSync = mForceFullScan
-        mForceFullScan = false
-        val fullWalk = mFullWalkPending
-        mFullWalkPending = false
-        val generation = mDirsGeneration.incrementAndGet()
-        val getImages = mIsPickImageIntent || mIsGetImageContentIntent
-        val getVideos = mIsPickVideoIntent || mIsGetVideoContentIntent
-        val getImagesOnly = getImages && !getVideos
-        val getVideosOnly = getVideos && !getImages
-        val getProperFileSize = config.directorySorting and SORT_BY_SIZE != 0
-        val tempFolderPath = config.tempFolderPath
-        val startedAt = System.currentTimeMillis()
-
-        val warm = FastScanner.isWarm(this)
-        val snapshotSignature = directorySnapshotSignature(getImagesOnly, getVideosOnly)
-        val newDirs = ArrayList<Directory>()
-
-        // Favorites and the Recycle bin live in the database. They are cheap to read, so they are built before any
-        // scan and are right from the first paint, however long the storage walk below takes
-        val fetcher = MediaFetcher(applicationContext)
-        mLastMediaFetcher = fetcher
-        var specialDirs = buildSpecialDirs(fetcher, getImagesOnly, getVideosOnly, getProperFileSize)
-
-        // show the scanned folders at once together with Favorites and the Recycle bin
-        fun paintQuick() {
-            val quickDirs = ArrayList<Directory>(newDirs)
-            quickDirs.addAll(specialDirs ?: cachedSpecialDirs(cachedDirs))
-
-            if (tempFolderPath.isNotEmpty() && quickDirs.none { it.path == tempFolderPath }) {
-                cachedDirs.firstOrNull { it.path == tempFolderPath }?.let { quickDirs.add(it) }
-            }
-
-            mLoadedInitialPhotos = true
-            mDirs = quickDirs.clone() as ArrayList<Directory>
-            setupAdapter(quickDirs)
-            runOnUiThread {
-                binding.directoriesRefreshLayout.isRefreshing = false
-                checkPlaceholderVisibility(quickDirs)
-            }
-            DirectoryCache.put(applicationContext, snapshotSignature, quickDirs)
-        }
-
-        if (warm) {
-            // 1. what is in memory goes on screen first, without touching the file system: deleted files, removed
-            // albums and the list of the last session show up at once
-            newDirs.addAll(buildNativeDirs(getImagesOnly, getVideosOnly))
-            if (isDestroyed || isFinishing) {
-                return
-            }
-            paintQuick()
-
-            // 2. the folders that matter most (holding media, top levels of the storage): milliseconds, so new
-            // downloads, deleted photos and removed albums are checked right after
-            // MediaStore reports new media at once, put it on screen before the folder timestamps are checked
-            val stages = listOf<() -> Boolean>(
-                { FastScanner.syncMediaStore(this) },
-                { FastScanner.quickRefreshFolders(this) },
-                { FastScanner.reconcileMediaStore(this, true) }
-            )
-            for (stage in stages) {
-                if (stage()) {
-                    if (isDestroyed || isFinishing) {
-                        return
-                    }
-
-                    newDirs.clear()
-                    newDirs.addAll(buildNativeDirs(getImagesOnly, getVideosOnly))
-                    if (generation == mDirsGeneration.get()) {
-                        paintQuick()
-                    }
-                }
-            }
-        } else {
-            // first start: nothing is indexed yet and the walk takes long on a big storage. MediaStore knows the
-            // media at once, so the albums show up while the walk runs
-            val bootstrap = FastScanner.getBootstrapSummaries(this, getImagesOnly, getVideosOnly, getNoMediaFoldersSync())
-            if (isDestroyed || isFinishing) {
-                return
-            }
-
-            if (bootstrap.isNotEmpty()) {
-                newDirs.addAll(buildNativeDirs(getImagesOnly, getVideosOnly, bootstrap))
-                paintQuick()
-            }
-
-            FastScanner.refresh(this, false)
-            if (isDestroyed || isFinishing) {
-                return
-            }
-
-            newDirs.clear()
-            newDirs.addAll(buildNativeDirs(getImagesOnly, getVideosOnly))
-            if (generation == mDirsGeneration.get()) {
-                paintQuick()
-            }
-        }
-
-        // 3. the rest of the storage: finds folders created deep inside other folders. The walk can take half a
-        // minute, so it runs on its own thread and the list is reloaded when it found something
-        if (fullWalk && warm) {
-            val appContext = applicationContext
-            Thread {
-                try {
-                    if (FastScanner.refresh(appContext, false) > 0 && !isDestroyed && !isFinishing) {
-                        runOnUiThread { onStorageChanged() }
-                    }
-                } catch (ignored: Throwable) {
-                }
-            }.start()
-        }
-
-        // the walk above can take long: read the database again when it did, a delete may have finished meanwhile
-        if (System.currentTimeMillis() - startedAt > 1500L) {
-            specialDirs = buildSpecialDirs(fetcher, getImagesOnly, getVideosOnly, getProperFileSize) ?: specialDirs
-        }
-        newDirs.addAll(specialDirs ?: cachedSpecialDirs(cachedDirs))
-
-        if (tempFolderPath.isNotEmpty() && newDirs.none { it.path == tempFolderPath }) {
-            cachedDirs.firstOrNull { it.path == tempFolderPath }?.let { newDirs.add(it) }
-        }
-
-        // a newer load that started meanwhile paints the current state, this one only keeps the database in sync
-        val isCurrent = generation == mDirsGeneration.get()
-        if (isCurrent) {
-            mLoadedInitialPhotos = true
-            setupAdapter(newDirs)
-            runOnUiThread {
-                binding.directoriesRefreshLayout.isRefreshing = false
-                checkPlaceholderVisibility(newDirs)
-            }
-            DirectoryCache.put(applicationContext, snapshotSignature, newDirs)
-        }
-
-        val cachedByPath = cachedDirs.associateBy { it.path }
-        val newPaths = newDirs.map { it.path }.toHashSet()
-        val changedDirs = newDirs.filter {
-            cachedByPath[it.path]?.copy(subfoldersCount = 0, subfoldersMediaCount = 0) != it
-        }
-        val removedDirs = cachedDirs.filter { it.path !in newPaths && it.path != tempFolderPath }
-        Thread {
-            try {
-                if (changedDirs.isNotEmpty()) {
-                    directoryDB.insertAll(changedDirs)
-                }
-                removedDirs.forEach { directoryDB.deleteDirPath(it.path) }
-            } catch (ignored: Exception) {
-            }
-        }.start()
-
-        val excludedFolders = config.excludedFolders
-        val everShownFolders = config.everShownFolders.toMutableSet() as HashSet<String>
-        newDirs.filter { dir ->
-            !excludedFolders.any { dir.path.startsWith(it) }
-        }.mapTo(everShownFolders) { it.path }
-
-        try {
-            config.everShownFolders = everShownFolders
-        } catch (e: Exception) {
-            config.everShownFolders = HashSet()
-        }
-
-        if (isCurrent) {
-            mDirs = newDirs.clone() as ArrayList<Directory>
-        }
-
-        if (config.appRunCount > 1) {
-            checkLastMediaChanged()
-        }
-
-        if (mDirs.size > 50) {
-            excludeSpamFolders()
-        }
-
-        if (mReloadRequested) {
-            mReloadRequested = false
-            runOnUiThread { getDirectories() }
-        }
-
-        // MediaStore knows the EXIF date taken of indexed files, pull it in the background now and then
-        val appContext = applicationContext
-        Thread {
-            val changed = FastScanner.syncDateTakens(appContext, forceDateSync)
-            if (changed > 0 && !isDestroyed && !isFinishing) {
-                runOnUiThread { getDirectories() }
-            }
-        }.start()
     }
 
     private fun setAsDefaultFolder() {
@@ -2136,11 +1703,9 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         mLastMediaHandler.removeCallbacksAndMessages(null)
         mLastMediaHandler.postDelayed({
             ensureBackgroundThread {
-                // MediaStore never reports hidden folders, the native check compares folder timestamps instead
-                val nativeChanged = FastScanner.isEnabled(this) && FastScanner.hasChanges(this)
                 val mediaId = getLatestMediaId()
                 val mediaDateId = getLatestMediaByDateId()
-                if (nativeChanged || mLatestMediaId != mediaId || mLatestMediaDateId != mediaDateId) {
+                if (mLatestMediaId != mediaId || mLatestMediaDateId != mediaDateId) {
                     mLatestMediaId = mediaId
                     mLatestMediaDateId = mediaDateId
                     runOnUiThread {
@@ -2151,7 +1716,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                     checkLastMediaChanged()
                 }
             }
-        }, FastScanner.getPollPeriod(this))
+        }, LAST_MEDIA_CHECK_PERIOD)
     }
 
     private fun checkRecycleBinItems() {

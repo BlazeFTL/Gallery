@@ -6,7 +6,7 @@ on:
     workflow_dispatch:
         inputs:
             build_type:
-                description: "Build type (release is signed with a stable CI key, debug installs as a separate .debug app)"
+                description: "Build type (both signed with the committed ci.keystore, debug installs as a separate .debug app)"
                 type: choice
                 default: release
                 options:
@@ -41,34 +41,15 @@ jobs:
             - name: Set up Gradle
               uses: gradle/actions/setup-gradle@v6
 
-            - name: Restore CI signing key
-              if: inputs.build_type == 'release'
-              id: key-cache
-              uses: actions/cache@v5
-              with:
-                  path: ~/ci-keystore
-                  key: ci-keystore-v1
-
-            - name: Create CI signing key
-              if: inputs.build_type == 'release' && steps.key-cache.outputs.cache-hit != 'true'
-              run: |
-                  mkdir -p ~/ci-keystore
-                  keytool -genkeypair -keystore ~/ci-keystore/ci.keystore \
-                      -storepass android-ci -keypass android-ci -alias ci \
-                      -keyalg RSA -keysize 2048 -validity 10000 \
-                      -dname "CN=Gallery CI, O=Fork, C=US"
-
             - name: Build APK
               env:
                   BUILD_TYPE: ${{ inputs.build_type }}
                   OPTIMIZE: ${{ inputs.optimize }}
               run: |
-                  if [ "$BUILD_TYPE" = "release" ]; then
-                      export SIGNING_STORE_FILE="$HOME/ci-keystore/ci.keystore"
-                      export SIGNING_STORE_PASSWORD=android-ci
-                      export SIGNING_KEY_ALIAS=ci
-                      export SIGNING_KEY_PASSWORD=android-ci
-                  fi
+                  export SIGNING_STORE_FILE="$GITHUB_WORKSPACE/ci.keystore"
+                  export SIGNING_STORE_PASSWORD=android
+                  export SIGNING_KEY_ALIAS=gallery
+                  export SIGNING_KEY_PASSWORD=android
                   type_cap="$(tr '[:lower:]' '[:upper:]' <<< "${BUILD_TYPE:0:1}")${BUILD_TYPE:1}"
                   chmod +x ./gradlew
                   ./gradlew --stacktrace \
