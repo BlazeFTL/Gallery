@@ -48,7 +48,6 @@ import org.fossify.commons.extensions.getProperTextColor
 import org.fossify.commons.extensions.isDynamicTheme
 import org.fossify.gallery.R
 
-private const val SELECTED_SCRIM = 0x4DFFFFFF
 private val SECTION_HUES = floatArrayOf(265f, 215f, 145f, 35f, 180f, 335f, 5f, 55f)
 
 private class RoundedOutlineProvider(var radius: Float) : ViewOutlineProvider() {
@@ -107,8 +106,7 @@ private fun roundedShape(color: Int, radii: FloatArray) = GradientDrawable().app
 }
 
 /**
- * Selection feedback for grid tiles. The tile keeps its size and shape, a light scrim marks it as selected and
- * the check badge does the rest. [key] identifies the bound item so recycled views always snap to their state.
+ * Selection feedback for grid tiles. The tile keeps its size and shape, the check badge marks it as selected. [key] identifies the bound item so recycled views always snap to their state.
  */
 fun View.setExpressiveSelected(selected: Boolean, key: Any?, idleRadiusPx: Float, selectedRadiusPx: Float) {
     val provider = outlineProvider as? RoundedOutlineProvider ?: RoundedOutlineProvider(idleRadiusPx).also {
@@ -122,12 +120,11 @@ fun View.setExpressiveSelected(selected: Boolean, key: Any?, idleRadiusPx: Float
     scaleX = 1f
     scaleY = 1f
     setTag(R.id.expressive_selection_key, key)
-    foreground = if (selected) ColorDrawable(SELECTED_SCRIM) else null
+    foreground = null
 }
 
 /**
- * Check badge of a selectable grid tile. Selected tiles show a filled check at the top end, the other tiles of a
- * running selection show an empty ring at the top start, and tiles outside of a selection show nothing.
+ * Check badge of a selectable grid tile. Selected tiles show a filled check at the top end, all other tiles show nothing.
  */
 fun ImageView.applySelectionBadge(selected: Boolean, selectionMode: Boolean, primary: Int, contrast: Int) {
     val params = layoutParams as? RelativeLayout.LayoutParams
@@ -151,14 +148,6 @@ fun ImageView.applySelectionBadge(selected: Boolean, selectionMode: Boolean, pri
             background?.mutate()?.colorFilter = PorterDuffColorFilter(primary, PorterDuff.Mode.SRC_IN)
             setImageResource(R.drawable.ic_check_vector)
             setColorFilter(contrast)
-        }
-
-        selectionMode -> {
-            visibility = View.VISIBLE
-            moveTo(false)
-            setBackgroundResource(R.drawable.bg_select_ring)
-            setImageDrawable(null)
-            clearColorFilter()
         }
 
         else -> visibility = View.GONE
