@@ -6,6 +6,7 @@ import android.graphics.drawable.PictureDrawable
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -20,52 +21,100 @@ import org.fossify.gallery.svg.SvgSoftwareLayerSetter
 import kotlin.math.abs
 
 class HoldPreview(private val activity: Activity) {
+    private enum class Phase { IDLE, DOWN, ARMED, PREVIEW }
+
     private val handler = Handler(Looper.getMainLooper())
+    private val slop = ViewConfiguration.get(activity).scaledTouchSlop
+    private var phase = Phase.IDLE
+    private var activeView: View? = null
+    private var pendingLoad: ((ImageView) -> Unit)? = null
+    private var downX = 0f
+    private var downY = 0f
     private var overlay: FrameLayout? = null
     private var image: ImageView? = null
-    private var pendingLoad: ((ImageView) -> Unit)? = null
-    private val showRunnable = Runnable { pendingLoad?.let { show(it) } }
 
+    private val previewRunnable = Runnable {
+        if (phase != Phase.ARMED) return@Runnable
+        phase = Phase.PREVIEW
+        pendingLoad?.let { show(it) }
+    }
+
+    private val armRunnable = Runnable {
+        if (phase != Phase.DOWN) return@Runnable
+        phase = Phase.ARMED
+        activeView?.let {
+            it.parent?.requestDisallowInterceptTouchEvent(true)
+            it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+        val rest = PREVIEW_HOLD_MS - ViewConfiguration.getLongPressTimeout()
+        handler.postDelayed(previewRunnable, if (rest > 0) rest else 0L)
+    }
+
+    /**
+     * Only active while [enabled] is true (a selection is running), otherwise the normal touch flow runs.
+     * Tap: toggles the item. Hold then release: normal long press (range select). Hold then swipe: normal long press
+     * and drag select. Hold in place until [PREVIEW_HOLD_MS]: preview, closes on release without touching the selection.
+     */
     @SuppressLint("ClickableViewAccessibility")
     fun attach(view: View, enabled: () -> Boolean, load: (ImageView) -> Unit) {
-        val slop = ViewConfiguration.get(view.context).scaledTouchSlop
-        var tracking = false
-        var downX = 0f
-        var downY = 0f
-
-        view.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    cancelPending()
-                    tracking = enabled()
-                    if (tracking) {
-                        downX = event.x
-                        downY = event.y
-                        pendingLoad = load
-                        handler.postDelayed(showRunnable, ViewConfiguration.getLongPressTimeout().toLong())
-                    }
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    if (tracking && overlay == null && (abs(event.x - downX) > slop || abs(event.y - downY) > slop)) {
-                        tracking = false
-                        cancelPending()
-                    }
-                }
-
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    tracking = false
-                    hide()
-                }
+        view.setOnTouchListener { v, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                reset()
+                if (!enabled()) return@setOnTouchListener false
+                phase = Phase.DOWN
+                activeView = v
+                pendingLoad = load
+                downX = event.x
+                downY = event.y
+                handler.postDelayed(armRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                return@setOnTouchListener true
             }
-            false
+
+            if (phase == Phase.IDLE) return@setOnTouchListener false
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    if (abs(event.x - downX) > slop || abs(event.y - downY) > slop) {
+                        when (phase) {
+                            Phase.DOWN -> reset()
+                            Phase.ARMED -> {
+                                val target = activeView
+                                reset()
+                                target?.performLongClick()
+                            }
+
+                            else -> Unit
+                        }
+                    }
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    val before = phase
+                    val target = activeView
+                    reset()
+                    when (before) {
+                        Phase.DOWN -> target?.performClick()
+                        Phase.ARMED -> target?.performLongClick()
+                        else -> Unit
+                    }
+                }
+
+                MotionEvent.ACTION_CANCEL -> reset()
+            }
+            true
         }
     }
 
-    private fun cancelPending() {
-        handler.removeCallbacks(showRunnable)
+    private fun reset() {
+        handler.removeCallbacks(armRunnable)
+        handler.removeCallbacks(previewRunnable)
+        phase = Phase.IDLE
+        activeView = null
         pendingLoad = null
+        hideOverlay()
     }
+
+    fun hide() = reset()
 
     private fun show(load: (ImageView) -> Unit) {
         if (overlay != null || activity.isFinishing || activity.isDestroyed) return
@@ -89,8 +138,7 @@ class HoldPreview(private val activity: Activity) {
         load(imageView)
     }
 
-    fun hide() {
-        cancelPending()
+    private fun hideOverlay() {
         val frame = overlay ?: return
         overlay = null
         image?.let { runCatching { Glide.with(activity).clear(it) } }
@@ -121,5 +169,9 @@ class HoldPreview(private val activity: Activity) {
                 )
                 .into(target)
         }
+    }
+
+    companion object {
+        const val PREVIEW_HOLD_MS = 1500L
     }
 }
