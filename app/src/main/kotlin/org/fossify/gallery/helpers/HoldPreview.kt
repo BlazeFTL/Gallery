@@ -3,8 +3,9 @@ package org.fossify.gallery.helpers
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.drawable.PictureDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -19,66 +20,51 @@ import org.fossify.gallery.svg.SvgSoftwareLayerSetter
 import kotlin.math.abs
 
 class HoldPreview(private val activity: Activity) {
+    private val handler = Handler(Looper.getMainLooper())
     private var overlay: FrameLayout? = null
     private var image: ImageView? = null
+    private var pendingLoad: ((ImageView) -> Unit)? = null
+    private val showRunnable = Runnable { pendingLoad?.let { show(it) } }
 
     @SuppressLint("ClickableViewAccessibility")
     fun attach(view: View, enabled: () -> Boolean, load: (ImageView) -> Unit) {
         val slop = ViewConfiguration.get(view.context).scaledTouchSlop
-        var consuming = false
-        var moved = false
+        var tracking = false
         var downX = 0f
         var downY = 0f
-        val showRunnable = Runnable {
-            view.parent?.requestDisallowInterceptTouchEvent(true)
-            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            show(load)
-        }
 
-        view.setOnTouchListener { v, event ->
+        view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    consuming = enabled()
-                    moved = false
-                    if (consuming) {
+                    cancelPending()
+                    tracking = enabled()
+                    if (tracking) {
                         downX = event.x
                         downY = event.y
-                        v.postDelayed(showRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                        pendingLoad = load
+                        handler.postDelayed(showRunnable, ViewConfiguration.getLongPressTimeout().toLong())
                     }
-                    consuming
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (consuming && overlay == null && !moved && (abs(event.x - downX) > slop || abs(event.y - downY) > slop)) {
-                        moved = true
-                        v.removeCallbacks(showRunnable)
+                    if (tracking && overlay == null && (abs(event.x - downX) > slop || abs(event.y - downY) > slop)) {
+                        tracking = false
+                        cancelPending()
                     }
-                    consuming
                 }
 
-                MotionEvent.ACTION_UP -> {
-                    v.removeCallbacks(showRunnable)
-                    val wasShowing = overlay != null
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracking = false
                     hide()
-                    if (consuming && !wasShowing && !moved) {
-                        v.performClick()
-                    }
-                    val result = consuming
-                    consuming = false
-                    result
                 }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    v.removeCallbacks(showRunnable)
-                    hide()
-                    val result = consuming
-                    consuming = false
-                    result
-                }
-
-                else -> consuming
             }
+            false
         }
+    }
+
+    private fun cancelPending() {
+        handler.removeCallbacks(showRunnable)
+        pendingLoad = null
     }
 
     private fun show(load: (ImageView) -> Unit) {
@@ -104,6 +90,7 @@ class HoldPreview(private val activity: Activity) {
     }
 
     fun hide() {
+        cancelPending()
         val frame = overlay ?: return
         overlay = null
         image?.let { runCatching { Glide.with(activity).clear(it) } }
