@@ -16,6 +16,10 @@ on:
                 description: "Optimize build: R8, resource shrinking and PNG crunching (release only)"
                 type: boolean
                 default: true
+            bump_version:
+                description: "Bump version (1.0.9 -> 1.1.0) and commit it"
+                type: boolean
+                default: false
             create_release:
                 description: "Create a release"
                 type: boolean
@@ -24,6 +28,9 @@ on:
 permissions:
     contents: write
 
+concurrency:
+    group: build-${{ github.ref }}
+
 jobs:
     build:
         runs-on: ubuntu-latest
@@ -31,6 +38,9 @@ jobs:
         steps:
             - name: Checkout
               uses: actions/checkout@v6
+              with:
+                  ref: ${{ github.ref }}
+                  fetch-depth: 0
 
             - name: Set up JDK
               uses: actions/setup-java@v5
@@ -40,6 +50,35 @@ jobs:
 
             - name: Set up Gradle
               uses: gradle/actions/setup-gradle@v6
+
+            - name: Set version
+              id: version
+              env:
+                  BUMP: ${{ inputs.bump_version }}
+              run: |
+                  echo "BUILT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+                  name="$(grep '^VERSION_NAME=' gradle.properties | cut -d= -f2 | tr -d '\r')"
+                  if [ "$BUMP" = true ]; then
+                      if [ "$GITHUB_REF_TYPE" != branch ]; then
+                          echo "Version bump needs a branch" >&2
+                          exit 1
+                      fi
+                      IFS=. read -r major minor patch <<< "$name"
+                      patch=$((patch + 1))
+                      if ((patch > 9)); then
+                          patch=0
+                          minor=$((minor + 1))
+                          if ((minor == 10)); then
+                              minor=0
+                              major=$((major + 1))
+                          fi
+                      fi
+                      name="$major.$minor.$patch"
+                      # +10 keeps per-ABI version codes (base + 1..4) from overlapping
+                      code="$(grep '^VERSION_CODE=' gradle.properties | cut -d= -f2 | tr -d '\r')"
+                      sed -i "s/^VERSION_NAME=.*/VERSION_NAME=$name/; s/^VERSION_CODE=.*/VERSION_CODE=$((code + 10))/" gradle.properties
+                  fi
+                  echo "name=$name" >> "$GITHUB_OUTPUT"
 
             - name: Build APK
               env:
@@ -63,8 +102,8 @@ jobs:
             - name: Collect APKs
               env:
                   BUILD_TYPE: ${{ inputs.build_type }}
+                  version: ${{ steps.version.outputs.name }}
               run: |
-                  version="$(grep '^VERSION_NAME=' gradle.properties | cut -d= -f2)"
                   mkdir -p dist
                   while IFS= read -r apk; do
                       case "$(basename "$apk")" in
@@ -123,18 +162,71 @@ jobs:
                   archive: false
                   if-no-files-found: ignore
 
+            - name: Commit version bump
+              if: inputs.bump_version
+              env:
+                  VERSION: ${{ steps.version.outputs.name }}
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git commit -m "chore: bump version to $VERSION" gradle.properties
+                  if git push origin "HEAD:$GITHUB_REF_NAME"; then
+                      echo "TARGET_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+                  else
+                      # branch moved during the build
+                      git pull --rebase --autostash origin "$GITHUB_REF_NAME"
+                      git push origin "HEAD:$GITHUB_REF_NAME"
+                  fi
+
             - name: Create release
               if: inputs.create_release
               env:
                   GH_TOKEN: ${{ github.token }}
                   BUILD_TYPE: ${{ inputs.build_type }}
-                  OPTIMIZE: ${{ inputs.optimize }}
+                  VERSION: ${{ steps.version.outputs.name }}
               run: |
-                  notes="Built from ${GITHUB_SHA::7} on ${GITHUB_REF_NAME}.
+                  tag="v$VERSION"
+                  flags=()
+                  if [ "$BUILD_TYPE" = debug ]; then
+                      tag="$tag-debug"
+                      flags+=(--prerelease)
+                  fi
+                  if git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
+                      tag="$tag-build.$GITHUB_RUN_NUMBER"
+                  fi
 
-                  Build type: ${BUILD_TYPE}
-                  Optimized: ${OPTIMIZE}"
-                  gh release create "build-${{ github.run_number }}" dist/*.apk \
-                      --target "${{ github.sha }}" \
-                      --title "Build ${{ github.run_number }} (${BUILD_TYPE})" \
-                      --notes "$notes"
+                  prev="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
+                  if [ -n "$prev" ] && git merge-base --is-ancestor "$prev" "$BUILT_SHA" 2> /dev/null; then
+                      range=("$prev..$BUILT_SHA")
+                  else
+                      prev=""
+                      range=(-n 30 "$BUILT_SHA")
+                  fi
+
+                  changes="$(git log --no-merges --format=%H "${range[@]}" | while read -r sha; do
+                      subject="$(git log -1 --format=%s "$sha")"
+                      case "$subject" in
+                          "chore: bump version"*) continue ;;
+                          "Add files via upload")
+                              # web uploads have no message, so list the files
+                              files="$(git diff-tree --root --no-commit-id --name-only -r "$sha" | sed 's|.*/||' | head -n 8 | paste -sd, - | sed 's/,/, /g')"
+                              subject="Updated $files"
+                              ;;
+                      esac
+                      echo "- $subject (${sha::7})"
+                  done)"
+
+                  {
+                      echo "## Changes"
+                      echo "${changes:-- No code changes}"
+                      if [ -n "$prev" ]; then
+                          echo
+                          echo "**Full diff:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$tag"
+                      fi
+                  } > notes.md
+
+                  gh release create "$tag" dist/*.apk \
+                      --target "${TARGET_SHA:-$BUILT_SHA}" \
+                      --title "Gallery $tag" \
+                      --notes-file notes.md \
+                      "${flags[@]}"
