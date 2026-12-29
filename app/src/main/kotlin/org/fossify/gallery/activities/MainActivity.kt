@@ -1813,8 +1813,9 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     }
 
     override fun recheckPinnedFolders() {
+        val dirs = ArrayList(getCurrentlyDisplayedDirs())
         ensureBackgroundThread {
-            gotDirectories(movePinnedDirectoriesToFront(getCurrentlyDisplayedDirs()))
+            gotDirectories(movePinnedDirectoriesToFront(dirs))
         }
     }
 

@@ -581,6 +581,8 @@ class DirectoryAdapter(
 
         currentDirectoriesHash = 0
         pinnedFolders = config.pinnedFolders
+        finishActMode()
+        activity.toast(if (pin) R.string.folder_pinned else R.string.folder_unpinned)
         listener?.recheckPinnedFolders()
     }
 
