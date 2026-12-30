@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_available">Update available</string>
+    <string name="update_info">Installed: %1$s\nNew: %2$s\nSize: %3$s\nReleased: %4$s</string>
+    <string name="update_now">Update</string>
+    <string name="update_never">Never remind</string>
+    <string name="update_downloading">Downloading update</string>
+    <string name="update_failed">Update failed</string>
+    <string name="update_overlay_message">To reopen the app automatically after updating, allow \"Display over other apps\".</string>
+    <string name="update_allow">Allow</string>
+    <string name="update_skip">Skip</string>
+    <string name="update_done">Updated. Tap to open.</string>
+    <string name="update_channel">Updates</string>
+</resources>

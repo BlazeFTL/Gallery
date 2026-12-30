@@ -78,6 +78,7 @@ import org.fossify.commons.models.Release
 import org.fossify.commons.views.MyGridLayoutManager
 import org.fossify.commons.views.MyRecyclerView
 import org.fossify.gallery.BuildConfig
+import org.fossify.gallery.helpers.UpdateChecker
 import org.fossify.gallery.R
 import org.fossify.gallery.adapters.DirectoryAdapter
 import org.fossify.gallery.databases.GalleryDatabase
@@ -240,6 +241,10 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                 || mIsGetAnyContentIntent
                 || mIsSetWallpaperIntent
 
+        if (savedInstanceState == null && !mIsThirdPartyIntent) {
+            UpdateChecker.check(this)
+        }
+
         setupOptionsMenu()
         refreshMenuItems()
 
@@ -303,6 +308,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
 
     override fun onResume() {
         super.onResume()
+        UpdateChecker.resume(this)
         updateMenuColors()
         config.isThirdPartyIntent = false
         mDateFormat = config.dateFormat
