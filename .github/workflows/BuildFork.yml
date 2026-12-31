@@ -1,8 +1,10 @@
 name: Build APK
 
-run-name: Build ${{ inputs.build_type }}
+run-name: ${{ github.event_name == 'push' && github.event.head_commit.message || format('Build {0}', inputs.build_type) }}
 
 on:
+    push:
+        branches: ["**"]
     workflow_dispatch:
         inputs:
             build_type:
@@ -29,7 +31,7 @@ permissions:
     contents: write
 
 concurrency:
-    group: build-${{ github.ref }}
+    group: build-${{ github.event_name }}-${{ github.ref }}
 
 jobs:
     build:
@@ -82,8 +84,9 @@ jobs:
 
             - name: Build APK
               env:
-                  BUILD_TYPE: ${{ inputs.build_type }}
-                  OPTIMIZE: ${{ inputs.optimize }}
+                  BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+                  OPTIMIZE: ${{ github.event_name == 'push' || inputs.optimize }}
+                  ABI_ARGS: ${{ github.event_name == 'push' && '-PABI_LIST=arm64-v8a -PUNIVERSAL_APK=false' || '-PUNIVERSAL_APK=true' }}
               run: |
                   export SIGNING_STORE_FILE="$GITHUB_WORKSPACE/ci.keystore"
                   export SIGNING_STORE_PASSWORD=android
@@ -96,12 +99,12 @@ jobs:
                       "-PSHRINK_RESOURCES=$OPTIMIZE" \
                       "-PCRUNCH_PNGS=$OPTIMIZE" \
                       -PABI_SPLITS=true \
-                      -PUNIVERSAL_APK=true \
+                      $ABI_ARGS \
                       ":app:assemble${type_cap}"
 
             - name: Collect APKs
               env:
-                  BUILD_TYPE: ${{ inputs.build_type }}
+                  BUILD_TYPE: ${{ inputs.build_type || 'release' }}
                   version: ${{ steps.version.outputs.name }}
               run: |
                   mkdir -p dist
