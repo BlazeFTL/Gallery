@@ -7,39 +7,17 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageInstaller
-import android.widget.Toast
 import org.fossify.gallery.R
 import org.fossify.gallery.helpers.UpdateChecker
+import java.io.File
 
 class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val prefs = UpdateChecker.prefs(context)
-        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            if (prefs.getBoolean(UpdateChecker.RELAUNCH, false)) {
-                prefs.edit().remove(UpdateChecker.RELAUNCH).apply()
-                relaunch(context)
-            }
-            return
-        }
-
-        when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                @Suppress("DEPRECATION")
-                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
-                context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
-
-            PackageInstaller.STATUS_SUCCESS -> Unit
-            else -> {
-                prefs.edit().remove(UpdateChecker.RELAUNCH).apply()
-                if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
-                    val error = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                        ?: context.getString(R.string.update_failed)
-                    Toast.makeText(context, error, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED || !prefs.getBoolean(UpdateChecker.RELAUNCH, false)) return
+        prefs.edit().remove(UpdateChecker.RELAUNCH).apply()
+        File(context.cacheDir, UpdateChecker.APK_NAME).delete()
+        relaunch(context)
     }
 
     private fun relaunch(context: Context) {
